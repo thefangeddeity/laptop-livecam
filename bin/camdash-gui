@@ -24,4 +24,8 @@ if [ -L "$SELF" ]; then SELF="$(readlink -f "$SELF")"; fi
 ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
 PY="$ROOT/.venv/bin/python"
 [ -x "$PY" ] || PY="$(command -v python3)"
+# `-m gui.app` resolves `gui` against the current directory (no .pth file
+# points at ROOT), so without this, running the command from anywhere
+# other than ROOT itself raised ModuleNotFoundError: No module named 'gui'.
+cd "$ROOT"
 exec "$PY" -m gui.app "$@"
