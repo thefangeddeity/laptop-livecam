@@ -15,7 +15,13 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# BASH_SOURCE reflects how this was invoked, not where it actually lives --
+# install-macos.py and this fix both reach it through a /usr/local/bin
+# symlink, and dirname of THAT resolves ROOT to /usr/local, not the app's
+# Resources/app. Follow the link first.
+SELF="${BASH_SOURCE[0]}"
+if [ -L "$SELF" ]; then SELF="$(readlink -f "$SELF")"; fi
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
 PY="$ROOT/.venv/bin/python"
 [ -x "$PY" ] || PY="$(command -v python3)"
 exec "$PY" -m gui.app "$@"
