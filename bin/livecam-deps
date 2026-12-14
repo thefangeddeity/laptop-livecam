@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+#
+# livecam-deps -- make sure the private Python (.venv) exists, still runs, and
+# has what the pipeline imports. Run by `livecam setup`; on its own as
+# `livecam deps`. Safe to run again: a healthy venv is left as it is.
+#
+# Why it exists: .venv links to the interpreter it was made from. When that
+# interpreter goes away (a Homebrew python@3.x uninstalled or upgraded), the
+# venv dies with it, broadcast-api falls back to a python without numpy, and
+# the camera stays dark while the streaming servers still look alive.
+
+set -euo pipefail
+
+if [ "$(id -u)" -eq 0 ]; then
+  echo "livecam-deps: refusing to run as root; run it as your normal user." >&2
+  exit 1
+fi
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(dirname "$BIN_DIR")"
+VENV="$ROOT/.venv"
+PY="$VENV/bin/python"
+export PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+
+G='\033[0;32m'; Y='\033[1;33m'; R='\033[0;31m'; N='\033[0m'
+
+# A base interpreter that should stay put: python.org's (signed, fixed path)
+# first, then Homebrew's, then whatever python3 is on PATH. Apple's
+# /usr/bin/python3 (Command Line Tools) only as the last resort.
+pick_base() {
+  local c
+  for c in /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
+           /usr/local/bin/python3 /opt/homebrew/bin/python3 "$(command -v python3 || true)" /usr/bin/python3; do
+    [ -n "$c" ] && [ -x "$c" ] && "$c" -c 'import sys, venv; sys.exit(sys.version_info < (3, 10))' 2>/dev/null \
+      && { echo "$c"; return 0; }
+  done
+  return 1
+}
+
+made_new=0
+if [ -x "$PY" ] && "$PY" -c 'import sys' 2>/dev/null; then
+  echo -e "  .venv: ${G}ok${N} ($("$PY" -c 'import sys; print(sys.version.split()[0])'), from $("$PY" -c 'import sys; print(sys._base_executable)'))"
+else
+  BASE="$(pick_base)" || { echo -e "${R}No usable python3 (3.10 or newer) found. Install one from python.org.${N}"; exit 1; }
+  if [ -e "$VENV" ] || [ -L "$VENV" ]; then
+    OLD="$VENV.broken-$(date +%Y%m%d-%H%M%S)"
+    echo -e "  .venv: ${Y}broken${N} (its python is gone) -- keeping it as $(basename "$OLD")"
+    mv "$VENV" "$OLD"
+  fi
+  echo "  creating .venv with $BASE ($("$BASE" -c 'import sys; print(sys.version.split()[0])'))"
+  "$BASE" -m venv "$VENV"
+  made_new=1
+fi
+
+# module -> pip package. cv2 is optional (CV and detection); the rest are not.
+missing=()
+for pair in flask:flask numpy:numpy PIL:pillow psutil:psutil; do
+  "$PY" -B -c "import ${pair%%:*}" 2>/dev/null || missing+=("${pair##*:}")
+done
+if [ ${#missing[@]} -gt 0 ]; then
+  echo "  installing: ${missing[*]}"
+  "$PY" -m pip install -q --only-binary=:all: "${missing[@]}"
+fi
+if ! "$PY" -B -c "import cv2" 2>/dev/null; then
+  # --no-deps: keep the numpy just installed. Binary wheels only -- a source
+  # build of OpenCV takes hours on these machines. On macOS 13 / x86_64 the
+  # newest wheel pip can use is picked by pip itself (4.12.0.88 for 3.14).
+  echo "  installing: opencv-python-headless"
+  "$PY" -m pip install -q --only-binary=:all: --no-deps opencv-python-headless \
+    || echo -e "  ${Y}opencv: no wheel for this Mac/Python -- CV and detection stay off${N}"
+fi
+"$PY" -B -c "import flask, numpy, PIL, psutil" \
+  && echo -e "  deps: ${G}ok${N} (flask, numpy, pillow, psutil$("$PY" -B -c 'import cv2' 2>/dev/null && echo ', opencv'))"
+
+if [ "$made_new" = 1 ]; then
+  echo -e "  ${Y}New python for the livecam:${N} macOS grants the camera and microphone per program,"
+  echo    "  so it will ask again the first time the livecam starts. Answer at this Mac's screen."
+fi

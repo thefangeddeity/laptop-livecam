@@ -41,6 +41,12 @@ echo ""
 
 command -v ffmpeg >/dev/null || { echo -e "${R}ffmpeg not found. Install: brew install ffmpeg${N}"; exit 1; }
 
+# ── Private Python (.venv): create or repair, install what's missing ──
+echo -e "${B}Checking the livecam's Python...${N}"
+"$BIN_DIR/livecam-deps"
+VENV_PY="$ROOT/.venv/bin/python"
+echo ""
+
 # ── Detect avfoundation cameras ──────────────────────────────────
 echo -e "${B}Detecting cameras (avfoundation)...${N}"
 LIST="$(ffmpeg -hide_banner -f avfoundation -list_devices true -i "" 2>&1 || true)"

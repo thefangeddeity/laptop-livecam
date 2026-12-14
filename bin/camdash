@@ -18,11 +18,21 @@ Launch with: camdash
 import sys
 sys.dont_write_bytecode = True
 
+# Run in the livecam's own .venv (psutil, Pillow), as `livecam monitor` does,
+# whichever python3 started us -- e.g. /usr/local/bin/camdash -> bin/camdash
+# under a python3 that lacks them. realpath: through that symlink.
+import os as _os
+_VENV_PY = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.realpath(__file__))), ".venv", "bin", "python")
+if (_os.path.exists(_VENV_PY) and not _os.environ.get("CAMDASH_IN_VENV")
+        and _os.path.realpath(sys.executable) != _os.path.realpath(_VENV_PY)):
+    _os.environ["CAMDASH_IN_VENV"] = "1"
+    _os.execv(_VENV_PY, [_VENV_PY, "-B", _os.path.realpath(__file__), *sys.argv[1:]])
+
 import curses, psutil, time, os, threading, subprocess, urllib.request, collections, re, textwrap, socket, sys, termios
 from PIL import Image
 
 # ---------- PATHS / CONFIG (macOS port: repo-relative, no FHS) ----------
-BIN_DIR   = os.path.dirname(os.path.abspath(__file__))
+BIN_DIR   = os.path.dirname(os.path.realpath(__file__))  # realpath: /usr/local/bin/camdash is a symlink
 ROOT      = os.path.dirname(BIN_DIR)
 WEB_DIR   = os.path.join(ROOT, "web")
 STATE_DIR = os.path.join(ROOT, "state")
@@ -549,23 +559,26 @@ def services_running():
     return proc("mediamtx") or proc("broadcast-api")
 
 def run_service_toggle():
-    # [p] pause: stop/start the running processes (launchd keepalive left intact).
+    # [p] start/stop now (= camdash --start / --stop); whether it starts at login is [o].
     try:
         _livecam("stop" if services_running() else "start", timeout=20)
     except Exception:
         pass
 
 def services_enabled():
-    # "enabled" == launchd agents are loaded (survive logout/reboot).
+    # "enabled" == the login agent is bootstrapped (starts at login). `livecam
+    # enabled` prints "streaming: ..." and "autostart: ..." lines; it once
+    # printed the bare word "enabled", which this used to compare against, so
+    # [o] always read "off" and could only ever turn the livecam on.
     try:
         result = subprocess.run([LIVECAM, "enabled"],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
-        return result.stdout.decode().strip() == "enabled"
+        return "autostart:  agent bootstrapped" in result.stdout.decode()
     except Exception:
         return False
 
 def run_service_onoff():
-    # [o] on/off: load/unload the launchd agents (persistent enable/disable).
+    # [o] autostart on/off (= camdash --enable / --disable): also starts or stops it now.
     global _intentional_off
     if services_enabled():
         _intentional_off = True
@@ -1480,12 +1493,12 @@ def draw_footer(scr, editing, svc=False):
         return
     if confirm_service:
         safe(scr, h - 1, 2,
-             "PAUSE: are you sure?  [y] yes  [any other key] cancel",
+             "START/STOP the livecam now: are you sure?  [y] yes  [any other key] cancel",
              curses.color_pair(1) | curses.A_BOLD)
         return
     if confirm_onoff:
         safe(scr, h - 1, 2,
-             "SERVER ON/OFF: are you sure?  [y] yes  [any other key] cancel",
+             "AUTOSTART ON/OFF (starts/stops it now too): are you sure?  [y] yes  [any other key] cancel",
              curses.color_pair(1) | curses.A_BOLD)
         return
     if camhub_mode and not editing:
@@ -1496,14 +1509,14 @@ def draw_footer(scr, editing, svc=False):
         footer2 = ""
     else:
         if not svc:
-            footer1 = "[i] cam IPs \u2022 [c] mssg clear \u2022 [o] on/off \u2022 [q] quit"
+            footer1 = "[i] cam IPs \u2022 [c] mssg clear \u2022 [o] autostart \u2022 [q] quit"
             footer2 = ""
         elif _footer_locked:
             footer1 = "[i] cam IPs \u2022 [f] feed" + (" \u2022 [x] expand" if feed_preview_on else "") + " \u2022 [l] mssg lock \u2022 [s] show \u2022 [b] blur \u2022 [h] hide"
-            footer2 = "[z] buzz \u2022 [p] pause \u2022 [o] on/off \u2022 [r] repair \u2022 [q] quit"
+            footer2 = "[z] buzz \u2022 [p] start/stop \u2022 [o] autostart \u2022 [r] repair \u2022 [q] quit"
         else:
             footer1 = "[i] cam IPs \u2022 [f] feed" + (" \u2022 [x] expand" if feed_preview_on else "") + " \u2022 [l] mssg lock \u2022 [m] mssg edit \u2022 [c] mssg clear \u2022 [s] show \u2022 [b] blur \u2022 [h] hide"
-            footer2 = "[z] buzz \u2022 [p] pause \u2022 [o] on/off \u2022 [r] repair \u2022 [q] quit"
+            footer2 = "[z] buzz \u2022 [p] start/stop \u2022 [o] autostart \u2022 [r] repair \u2022 [q] quit"
     _fw = w - 4
     _items = (footer1 + (" \u2022 " + footer2 if footer2 else "")).split(" \u2022 ")
     _all = []
@@ -1870,5 +1883,51 @@ def main(scr):
         scr.refresh()
 
 
+# ---------- Command line ----------
+# The same flags on macOS and Linux, never needing sudo:
+#   camdash --start | --stop | --restart | --status
+#   camdash --enable | --disable      autostart at login on/off (and start/stop now)
+#   camdash --yield                   hand the camera to the organism
+#   camdash --repair | --deps
+# On macOS they are the `livecam` verbs, run as the logged-in user (launchd's
+# gui domain); under sudo they would land in root's domain and lose the camera.
+CLI_VERBS = {"--start": "start", "--stop": "stop", "--restart": "restart", "--status": "status",
+             "--enable": "enable", "--disable": "disable", "--yield": "yield",
+             "--repair": "repair", "--deps": "deps"}
+
+CLI_HELP = """camdash                 the dashboard
+camdash --start         start the livecam now
+camdash --stop          stop it now (it still starts at login if autostart is on)
+camdash --restart       stop, then start
+camdash --status        what is running
+camdash --enable        autostart at login on, and start now
+camdash --disable       autostart at login off, and stop now
+camdash --yield         stop and hand the camera to the organism
+camdash --repair        kill stray capture processes and restart the pipeline
+camdash --deps          check the livecam's Python, install what it lacks
+No sudo needed."""
+
+
+def cli(args):
+    verb = args[0]
+    if verb in ("-h", "--help"):
+        print(CLI_HELP)
+        return 0
+    if verb not in CLI_VERBS:
+        print(f"camdash: unknown option {verb}\n\n{CLI_HELP}", file=sys.stderr)
+        return 2
+    if os.geteuid() == 0:
+        print("camdash: run it without sudo -- on macOS the livecam belongs to your login session",
+              file=sys.stderr)
+        return 2
+    if verb == "--status":
+        rc = subprocess.run([LIVECAM, "status"]).returncode
+        subprocess.run([LIVECAM, "enabled"])
+        return rc
+    return subprocess.run([LIVECAM, CLI_VERBS[verb], *args[1:]]).returncode
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        sys.exit(cli(sys.argv[1:]))
     curses.wrapper(main)

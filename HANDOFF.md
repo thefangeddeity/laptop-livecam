@@ -365,3 +365,27 @@ main-serve-guard, windows-art)?
   can't click-drag. TeamViewer deferred. 4 GB RAM; Wi-Fi 2.4 GHz only.
 - ariana: display dim/undim = charger flapping (hardware). 7elwe DNS: fixed by Ron (Wi-Fi DNS
   back to DHCP; 192.168.18.60 was a dead resolver).
+
+## 2026-12-15 -- camdash controls, deps, host viewer (both lineages)
+
+- camdash flags, same on Linux and macOS, no sudo: --start --stop --restart --status
+  --enable --disable --yield --repair --deps --help. Keys: p = start/stop now,
+  o = autostart on/off, r = repair. macOS passes them to bin/livecam as the login user
+  (refuses to run as root: launchd gui domain + camera grant).
+- macOS fixes in bin/camdash: services_enabled() compared `livecam enabled` output to
+  the bare word "enabled" (it prints two lines), so o could only ever turn the livecam
+  on; BIN_DIR used abspath, so through /usr/local/bin/camdash it looked for
+  /usr/local/bin/livecam; camdash now re-execs into .venv (psutil, Pillow).
+- bin/livecam-deps (also `livecam deps`, run by `livecam setup`): rebuilds .venv when its
+  interpreter is gone (keeps the old one as .venv.broken-<ts>, git-ignored), installs
+  flask numpy pillow psutil and opencv-python-headless (binary wheels only). A new
+  interpreter means a new camera/mic grant on first start.
+- web/host.html: Show / Hide switch (sets /api/feed-mode for every viewer), "Feed hidden
+  for everyone" overlay, "full viewer" -> /llc?full (was /?full, which led back here).
+- Linux side (main): hls-livecam-ctl (root helper, the only sudoers rule for the user;
+  the wildcard hls-livecam-services rule is removed on upgrade), hls-livecam-deps,
+  host.html + /api/is-host ported. Tested: Arch fresh setup x2 identical, flags and
+  p/o/r keys as a user holding only the ctl rule; Debian (Ubuntu 24.04 container) the
+  same, private OpenCV 4.10 path included; is-host true on the node, false remotely
+  (direct and via tailscale serve).
+- Not released. Needs the usual release: version bump, tags, deb/pkg/dmg, AUR.

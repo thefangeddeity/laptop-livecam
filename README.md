@@ -67,11 +67,8 @@ mediamtx ships in `vendor/` (darwin binary); nothing else is downloaded.
 ## Install / run
 
 ```bash
-# one-time: create the venv and install deps (flask numpy pillow psutil)
-python3 -m venv .venv
-./.venv/bin/python -m pip install flask numpy pillow psutil
-
-# detect the camera, write config, start, and install the login agent
+# create the private Python (.venv) and its packages, detect the camera,
+# write config, start, and install the login agent
 ./bin/livecam setup
 
 # ...or just run without a login item:
@@ -93,6 +90,7 @@ Add `bin/` to your `PATH` (or `alias livecam=$PWD/bin/livecam`) to drop the
 | `livecam repair` | Kill stray ffmpeg and reconverge the pipeline |
 | `livecam dark` | Toggle the dark-mode cloak (renders block-art `dark.png`) |
 | `livecam monitor [--expanded]` | Launch the `camdash` TUI |
+| `livecam deps` | Create or repair `.venv` and install what it lacks (run by `setup`) |
 | `livecam logs [mediamtx\|api]` | Tail service logs |
 | `livecam enable` / `disable` | Install / remove the launchd login agent |
 | `livecam urls` | Print viewer / stream URLs |
@@ -100,8 +98,19 @@ Add `bin/` to your `PATH` (or `alias livecam=$PWD/bin/livecam`) to drop the
 ### camdash keys
 
 `f` feed preview · `x` expand · `s` show · `b` blur(cloak) · `h` hide · `w` B&W ·
-`m` message · `l` lock msg · `c` clear msg · `z` buzz · `i` cam IPs · `p` pause ·
-`o` on/off · `r` repair · `q` quit
+`m` message · `l` lock msg · `c` clear msg · `z` buzz · `i` cam IPs ·
+`p` start/stop now · `o` autostart on/off · `r` repair · `q` quit
+
+### camdash flags
+
+The same flags as on Linux, and none needs `sudo`:
+
+```
+camdash --start | --stop | --restart | --status
+camdash --enable | --disable    # start at login or not (and start/stop now)
+camdash --yield                 # hand the camera to the organism
+camdash --repair | --deps
+```
 
 ---
 

@@ -771,6 +771,7 @@ livecam — hls-livecam-server (macOS)
   livecam repair                kill stray ffmpeg + restart pipeline
   livecam dark                  toggle dark-mode cloak
   livecam monitor [--expanded]  launch the camdash TUI
+  livecam deps                  create or repair .venv, install what it lacks
   livecam logs [mediamtx|api]   tail logs
   livecam enable | disable      login autostart (launchd)
   livecam enabled               print enabled/disabled
@@ -792,6 +793,7 @@ case "${1:-}" in
   enable)  cmd_enable ;;
   disable) cmd_disable ;;
   enabled) cmd_enabled ;;
+  deps)    exec "$BIN_DIR/livecam-deps" ;;
   urls)    cmd_urls ;;
   ""|-h|--help|help) usage ;;
   *) echo "Unknown command: $1" >&2; usage; exit 1 ;;
