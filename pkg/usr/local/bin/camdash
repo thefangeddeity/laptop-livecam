@@ -507,6 +507,20 @@ def draw_camhub_pane(scr, y, x, h, w, base):
         _hy = y + h - 1 - len(_all) + _i
         safe(scr, _hy, x + 2, _line[:inner_w], hint_attr)
 
+# ---------- LIVECAM CONTROLS ----------
+# Starting, stopping, enabling and repairing go through one root helper,
+# hls-livecam-ctl, which the sudoers rule from hls-livecam-setup allows
+# without a password. Nothing here calls systemctl as root directly.
+CTL = "/usr/share/hls-livecam-server/hls-livecam-ctl"
+SUITE_TARGET = "hls-livecam.target"
+ORGANISM_TARGET = "cambrian.target"
+
+
+def _ctl(verb, timeout=60, quiet=True):
+    cmd = [CTL, verb] if os.geteuid() == 0 else ["sudo", "-n", CTL, verb]
+    out = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if quiet else {}
+    return subprocess.run(cmd, timeout=timeout, **out).returncode
+
 # ---------- REPAIR ----------
 def run_repair():
     global repair_status, last_repair_time
@@ -514,14 +528,10 @@ def run_repair():
         if repair_status == "RUNNING":
             return
         repair_status = "RUNNING"
-    cmd = ["hls-livecam-repair"]
-    if os.geteuid() != 0:
-        cmd = ["sudo", "-n"] + cmd
     try:
-        subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=60)
+        rc = _ctl("repair", timeout=60)
         with repair_lock:
-            repair_status = "OK"
+            repair_status = "OK" if rc == 0 else "FAIL"
     except Exception:
         with repair_lock:
             repair_status = "FAIL"
@@ -539,65 +549,35 @@ def run_dark_toggle():
         pass
 
 # ---------- SERVICE TOGGLE ----------
-SERVICES = ["mediamtx", "ffmpeg-cam", "nginx", "broadcast-api"]
-
 def services_running():
-    if _is_nginx_shared():
-        return proc("mediamtx") or proc("broadcast-api")
-    return proc("mediamtx") or proc("nginx")
+    # The livecam's own services (hls-livecam.target). nginx is left out: it
+    # may serve other sites, so stopping the livecam never stops it.
+    return proc("mediamtx") or proc("broadcast-api")
 
 def run_service_toggle():
-    if services_running():
-        try:
-            subprocess.run(["sudo", "-n", "systemctl", "stop"] + SERVICES,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            subprocess.run(["sudo", "-n", "systemctl", "mask", "ffmpeg-cam"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        except Exception:
-            pass
-    else:
-        try:
-            subprocess.run(["sudo", "-n", "systemctl", "unmask", "ffmpeg-cam"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-            subprocess.run(["sudo", "-n", "systemctl", "start"] + SERVICES,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-        except Exception:
-            pass
+    # [p] start/stop now (= camdash --start / --stop); autostart is [o].
+    try:
+        _ctl("stop" if services_running() else "start", timeout=30)
+    except Exception:
+        pass
 
 def services_enabled():
+    # Autostart at boot: is hls-livecam.target enabled?
     try:
-        svc_check = "mediamtx" if _is_nginx_shared() else "nginx"
-        result = subprocess.run(
-            ["systemctl", "is-enabled", svc_check],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+        result = subprocess.run(["systemctl", "is-enabled", SUITE_TARGET],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
         return result.stdout.decode().strip() == "enabled"
     except Exception:
         return False
 
 def run_service_onoff():
+    # [o] autostart on/off (= camdash --enable / --disable): also starts or stops it now.
     global _intentional_off
-    if services_enabled():
-        _intentional_off = True
-        try:
-            shared = _is_nginx_shared()
-            svcs = [s for s in SERVICES if not (s == "nginx" and shared)]
-            subprocess.run(["sudo", "-n", "systemctl", "disable", "--now"] + svcs,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            subprocess.run(["sudo", "-n", "systemctl", "mask", "ffmpeg-cam"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        except Exception:
-            pass
-    else:
-        _intentional_off = False
-        try:
-            shared = _is_nginx_shared()
-            svcs = [s for s in SERVICES if not (s == "nginx" and shared)]
-            subprocess.run(["sudo", "-n", "systemctl", "unmask", "ffmpeg-cam"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-            subprocess.run(["sudo", "-n", "systemctl", "enable", "--now"] + svcs,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-        except Exception:
-            pass
+    _intentional_off = services_enabled()
+    try:
+        _ctl("disable" if _intentional_off else "enable", timeout=30)
+    except Exception:
+        pass
 
 # ---------- GUI SUPPORT (additive; run-5 Linux GUI port) ----------
 # Bridges camdash's Linux-native API to what gui/probes.py and gui/app.py
@@ -1597,12 +1577,12 @@ def draw_footer(scr, editing, svc=False):
         return
     if confirm_service:
         safe(scr, h - 1, 2,
-             "PAUSE: are you sure?  [y] yes  [any other key] cancel",
+             "START/STOP the livecam now: are you sure?  [y] yes  [any other key] cancel",
              curses.color_pair(1) | curses.A_BOLD)
         return
     if confirm_onoff:
         safe(scr, h - 1, 2,
-             "SERVER ON/OFF: are you sure?  [y] yes  [any other key] cancel",
+             "AUTOSTART ON/OFF (starts/stops it now too): are you sure?  [y] yes  [any other key] cancel",
              curses.color_pair(1) | curses.A_BOLD)
         return
     if camhub_mode and not editing:
@@ -1613,14 +1593,14 @@ def draw_footer(scr, editing, svc=False):
         footer2 = ""
     else:
         if not svc:
-            footer1 = "[i] cam IPs \u2022 [c] mssg clear \u2022 [o] on/off \u2022 [q] quit"
+            footer1 = "[i] cam IPs \u2022 [c] mssg clear \u2022 [o] autostart \u2022 [q] quit"
             footer2 = ""
         elif _footer_locked:
             footer1 = "[i] cam IPs \u2022 [f] feed" + (" \u2022 [x] expand" if feed_preview_on else "") + " \u2022 [l] mssg lock \u2022 [s] show \u2022 [b] cv \u2022 [v] foveal \u2022 [h] hide"
-            footer2 = "[z] buzz \u2022 [p] pause \u2022 [o] on/off \u2022 [r] repair \u2022 [q] quit"
+            footer2 = "[z] buzz \u2022 [p] start/stop \u2022 [o] autostart \u2022 [r] repair \u2022 [q] quit"
         else:
             footer1 = "[i] cam IPs \u2022 [f] feed" + (" \u2022 [x] expand" if feed_preview_on else "") + " \u2022 [l] mssg lock \u2022 [m] mssg edit \u2022 [c] mssg clear \u2022 [s] show \u2022 [b] cv \u2022 [v] foveal \u2022 [h] hide"
-            footer2 = "[z] buzz \u2022 [p] pause \u2022 [o] on/off \u2022 [r] repair \u2022 [q] quit"
+            footer2 = "[z] buzz \u2022 [p] start/stop \u2022 [o] autostart \u2022 [r] repair \u2022 [q] quit"
     _fw = w - 4
     _items = (footer1 + (" \u2022 " + footer2 if footer2 else "")).split(" \u2022 ")
     _all = []
@@ -1992,17 +1972,30 @@ def main(scr):
         scr.refresh()
 
 
-# ---------- The camera suite ----------
+# ---------- Command line ----------
+# The same flags on Linux and macOS, never needing sudo:
+#   camdash --start | --stop | --restart | --status
+#   camdash --enable | --disable      autostart at boot on/off (and start/stop now)
+#   camdash --yield                   hand the camera to the organism
+#   camdash --repair | --deps
 # The livecam and cambrian-perception share the camera and never run together
 # (hls-livecam.target and cambrian.target conflict): starting either stops the
-# other, and the stopped one stays off -- across reboots -- until it is started
-# again. Which target is enabled is which one comes back at boot. Plain text,
-# for SSH and scripts:
-#   camdash --start    the livecam takes the camera (the organism stops)
-#   camdash --yield    the livecam stops and stays off at boot
-#   camdash --status   which one has the camera
-SUITE_TARGET = "hls-livecam.target"
-ORGANISM_TARGET = "cambrian.target"
+# other. Which target is enabled is which one comes back at boot.
+CLI_VERBS = {"--start": "start", "--stop": "stop", "--restart": "restart",
+             "--enable": "enable", "--disable": "disable", "--yield": "yield",
+             "--repair": "repair", "--deps": "deps"}
+
+CLI_HELP = """camdash                 the dashboard
+camdash --start         start the livecam now
+camdash --stop          stop it now (it still starts at boot if autostart is on)
+camdash --restart       stop, then start
+camdash --status        what is running
+camdash --enable        autostart at boot on, and start now
+camdash --disable       autostart at boot off, and stop now
+camdash --yield         stop and hand the camera to the organism
+camdash --repair        kill stray capture processes and restart the pipeline
+camdash --deps          check the livecam's Python, install what it lacks
+No sudo needed."""
 
 
 def _unit_exists(unit):
@@ -2013,27 +2006,11 @@ def _unit_active(unit):
     return subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
 
 
-def _as_root(args):
-    return subprocess.run(args if os.geteuid() == 0 else ["sudo"] + args).returncode
-
-
-def suite_cli(verb):
+def print_status():
     if not _unit_exists(SUITE_TARGET):
         print("hls-livecam.target isn't installed -- run: sudo hls-livecam-setup")
         return 1
     organism = _unit_exists(ORGANISM_TARGET)
-    if verb == "--start":
-        if organism:
-            if _unit_active(ORGANISM_TARGET):
-                print("the organism is yielding the camera to the livecam (it saves first) ...")
-            _as_root(["systemctl", "disable", "--quiet", ORGANISM_TARGET])
-        rc = _as_root(["systemctl", "enable", "--quiet", SUITE_TARGET]) or _as_root(["systemctl", "start", SUITE_TARGET])
-        if rc:
-            return rc
-    elif verb == "--yield":
-        rc = _as_root(["systemctl", "disable", "--quiet", "--now", SUITE_TARGET])
-        if rc:
-            return rc
     on = _unit_active(SUITE_TARGET)
     if on:
         print("livecam       running")
@@ -2041,6 +2018,7 @@ def suite_cli(verb):
         print("livecam       off -- the organism has the camera; `camdash --start` takes it back")
     else:
         print("livecam       off -- `camdash --start` starts it")
+    print(f"autostart     {'on' if services_enabled() else 'off'}")
     members = subprocess.run(["systemctl", "show", "-p", "Wants", "--value", SUITE_TARGET],
                              capture_output=True, text=True).stdout.split()
     for unit in sorted(members):
@@ -2051,7 +2029,27 @@ def suite_cli(verb):
     return 0
 
 
+def cli(args):
+    verb = args[0]
+    if verb in ("-h", "--help"):
+        print(CLI_HELP)
+        return 0
+    if verb == "--status":
+        return print_status()
+    if verb not in CLI_VERBS:
+        print(f"camdash: unknown option {verb}\n\n{CLI_HELP}", file=sys.stderr)
+        return 2
+    rc = _ctl(CLI_VERBS[verb], timeout=600, quiet=False)
+    if rc == 1 and os.geteuid() != 0 and not os.access(CTL, os.X_OK):
+        print("camdash: hls-livecam-ctl is missing -- reinstall the package", file=sys.stderr)
+    elif rc == 1 and os.geteuid() != 0:
+        print("camdash: if sudo refused, run `sudo hls-livecam-setup` once to allow it", file=sys.stderr)
+    if verb in ("--start", "--stop", "--restart", "--enable", "--disable", "--yield"):
+        print_status()
+    return rc
+
+
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] in ("--start", "--yield", "--status"):
-        sys.exit(suite_cli(sys.argv[1]))
+    if len(sys.argv) > 1:
+        sys.exit(cli(sys.argv[1:]))
     curses.wrapper(main)

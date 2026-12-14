@@ -87,6 +87,7 @@ pre_remove() {
     systemctl daemon-reload      2>/dev/null || true
     rm -f /etc/sudoers.d/hls-livecam-dark
     rm -f /etc/sudoers.d/hls-livecam-services
+    rm -f /etc/sudoers.d/hls-livecam-ctl
     rm -f /etc/sudoers.d/camdash-smart
     # NEVER stop or disable nginx. It is a system-wide service shared with
     # every other site on the host -- ele-messenger is on the same nginx on

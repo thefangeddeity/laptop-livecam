@@ -297,45 +297,12 @@ if ! modinfo v4l2loopback >/dev/null 2>&1; then
         exit 1
     fi
 fi
-# pyfakewebcam ships vendored in this package (vendor/README.md); broadcast-api
-# prefers a distro copy and falls back to it. This check used to import it
-# WITHOUT the vendored path, so it always failed and pip-installed a second,
-# unowned copy as root -- the exact thing 7.0.12 removed from postinst.
-if ! PYTHONPATH=/usr/share/hls-livecam-server/vendor python3 -c "import pyfakewebcam" 2>/dev/null; then
-    echo -e "${RED}ERROR: the vendored pyfakewebcam does not import; reinstall the package.${NC}"
+# The livecam's Python: distro modules present, vendored pyfakewebcam, and an
+# OpenCV new enough for the detector (hls-livecam-deps; also camdash --deps).
+echo -e "${BOLD}Checking the livecam's Python...${NC}"
+if ! /usr/share/hls-livecam-server/hls-livecam-deps; then
+    echo -e "${RED}ERROR: the livecam's Python is incomplete (see above).${NC}"
     exit 1
-fi
-# -- OpenCV new enough for the detector --------------------------
-# YOLOv8 needs OpenCV >= 4.7. Ubuntu 24.04 and Debian 12 ship 4.6, which loads
-# the model and then fails a shape assertion on every pass: the node streams
-# and never detects. There, and only there, install a pinned
-# opencv-python-headless into a directory this package owns at runtime.
-# --no-deps: it uses the distro's numpy (measured: 4.10.0.84 runs yolov8n on
-# Ubuntu 24.04 with numpy 1.26). Re-runs keep an existing copy.
-CV_PRIVATE=/usr/share/hls-livecam-server/opencv
-CV_PIN=4.10.0.84
-SYS_CV=$(python3 -c "import cv2; print(cv2.__version__)" 2>/dev/null || echo 0)
-if python3 -c "import sys; v=[int(x) for x in sys.argv[1].split('.')[:2]]; sys.exit(0 if v >= [4, 7] else 1)" "$SYS_CV" 2>/dev/null; then
-    echo -e "  ${GREEN}OpenCV ${SYS_CV} from the distro runs the detector.${NC}"
-    rm -rf "$CV_PRIVATE"
-elif [ -f "$CV_PRIVATE/.pin-$CV_PIN" ] && PYTHONPATH="$CV_PRIVATE" python3 -c "import cv2" 2>/dev/null; then
-    chmod -R a+rX "$CV_PRIVATE"
-    echo -e "  ${GREEN}Private OpenCV $CV_PIN already installed (distro has ${SYS_CV}).${NC}"
-else
-    echo "  Distro OpenCV ${SYS_CV} cannot run YOLOv8 -- installing opencv-python-headless ${CV_PIN} for laptop-livecam only..."
-    rm -rf "$CV_PRIVATE.tmp"
-    if python3 -m pip install -q --no-deps --break-system-packages --target "$CV_PRIVATE.tmp" "opencv-python-headless==$CV_PIN" 2>/dev/null || \
-       python3 -m pip install -q --no-deps --target "$CV_PRIVATE.tmp" "opencv-python-headless==$CV_PIN"; then
-        rm -rf "$CV_PRIVATE"; mv "$CV_PRIVATE.tmp" "$CV_PRIVATE"; touch "$CV_PRIVATE/.pin-$CV_PIN"
-        # pip builds --target in a 0700 temp dir. Unreadable by www-data, the
-        # path entry is silently skipped and the service imports the distro's
-        # OpenCV 4.6 again -- measured: libopencv_dnn.so.4.6.0 mapped.
-        chmod -R a+rX "$CV_PRIVATE"
-        echo -e "  ${GREEN}Private OpenCV $(PYTHONPATH="$CV_PRIVATE" python3 -c "import cv2; print(cv2.__version__)") installed.${NC}"
-    else
-        rm -rf "$CV_PRIVATE.tmp"
-        echo -e "  ${YELLOW}Could not download OpenCV (network?). Streaming will work; detection will not until setup is re-run.${NC}"
-    fi
 fi
 cat > /etc/modules-load.d/v4l2loopback.conf << 'EOF'
 v4l2loopback
@@ -436,6 +403,7 @@ chmod 0644 "$WEB_ROOT/index.html"
 # post_upgrade hook did -- so every first install served 404 at /. Found by
 # setup's own check on a clean node, 2026-11-10.
 install -m0644 /usr/share/hls-livecam-server/home.html "$WEB_ROOT/home.html"
+install -m0644 /usr/share/hls-livecam-server/host.html "$WEB_ROOT/host.html"
 
 # Cams viewer
 mkdir -p "$WEB_ROOT/cams"
@@ -488,19 +456,18 @@ if [ -n "$SUDO_USER_NAME" ]; then
   echo "$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/sbin/smartctl" > /etc/sudoers.d/camdash-smart
   chown root:root /etc/sudoers.d/camdash-smart
   chmod 440 /etc/sudoers.d/camdash-smart
-  # [s] service toggle
-  cat > /etc/sudoers.d/hls-livecam-services << EOF
-$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/bin/systemctl start *
-$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/bin/systemctl stop *
-$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/bin/systemctl enable *
-$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/bin/systemctl disable *
-$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/bin/systemctl mask *
-$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/bin/systemctl unmask *
-EOF
-  chown root:root /etc/sudoers.d/hls-livecam-services
-  chmod 440 /etc/sudoers.d/hls-livecam-services
+  # camdash's livecam controls ([p] [o] [r], --start/--stop/--enable/...):
+  # one root helper, checked arguments, nothing else.
+  echo "$SUDO_USER_NAME ALL=(root) NOPASSWD: /usr/share/hls-livecam-server/hls-livecam-ctl" > /etc/sudoers.d/hls-livecam-ctl
+  chown root:root /etc/sudoers.d/hls-livecam-ctl
+  chmod 440 /etc/sudoers.d/hls-livecam-ctl
+  visudo -cf /etc/sudoers.d/hls-livecam-ctl >/dev/null || { rm -f /etc/sudoers.d/hls-livecam-ctl; echo -e "  ${RED}hls-livecam-ctl sudoers rule rejected by visudo.${NC}"; }
   echo -e "  ${GREEN}Sudoers entries written for $SUDO_USER_NAME.${NC}"
 fi
+
+# Retire the wildcard systemctl rules earlier versions wrote: they let the
+# user start or enable any unit, which is root in all but name.
+rm -f /etc/sudoers.d/hls-livecam-services
 
 # -- Studio sudoers: the service user drives its own units -------
 # Both names are listed because the service user differs by distro --

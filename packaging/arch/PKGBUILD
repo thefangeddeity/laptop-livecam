@@ -158,7 +158,7 @@ package() {
     # installs hls-livecam.target from this same directory. The package shipped
     # NEITHER, so a fresh Arch install ran the wizard to the end and then
     # failed to put anything under the target -- the switch camdash --start /
-    # --yield / --status operates. The .deb never showed it, because pkg/ is
+    # --stop / --enable / --disable operates. The .deb never showed it, because pkg/ is
     # packaged wholesale there and both files came along for free. Third time
     # this payload has been enumerated short; see cv_persist and vendor/
     # hls.min.js above.
@@ -166,6 +166,15 @@ package() {
                    "$pkgdir/usr/share/hls-livecam-server/hls-livecam-suite"
     install -Dm644 pkg/usr/share/hls-livecam-server/hls-livecam.target \
                    "$pkgdir/usr/share/hls-livecam-server/hls-livecam.target"
+    # camdash's livecam controls run as root through this helper (the only
+    # thing the sudoers rule allows); setup checks the Python with the other.
+    # The viewer on the livecam itself (picture only; index.html sends it there).
+    install -Dm644 pkg/usr/share/hls-livecam-server/host.html \
+                   "$pkgdir/usr/share/hls-livecam-server/host.html"
+    install -Dm755 pkg/usr/share/hls-livecam-server/hls-livecam-ctl \
+                   "$pkgdir/usr/share/hls-livecam-server/hls-livecam-ctl"
+    install -Dm755 pkg/usr/share/hls-livecam-server/hls-livecam-deps \
+                   "$pkgdir/usr/share/hls-livecam-server/hls-livecam-deps"
 
     # ── Home page ────────────────────────────────────────────────────────────
     # The nginx config this package installs serves / from the web root's
@@ -214,7 +223,7 @@ package() {
     install -Dm644 pkg/etc/nginx/conf.d/hls-livecam.conf                    "$pkgdir/etc/nginx/conf.d/hls-livecam.conf"
 
     # ── Sudoers ───────────────────────────────────────────────────────────────
-    # All sudoers.d entries (hls-livecam-dark, hls-livecam-services, camdash-smart)
+    # All sudoers.d entries (hls-livecam-dark, hls-livecam-ctl, camdash-smart)
     # are written dynamically by hls-livecam-setup at configure time — setup owns
     # sudoers, package() does not ship a static copy (v5.2.1: the shipped copy was
     # a stale fossil that setup immediately overwrites on first run anyway).

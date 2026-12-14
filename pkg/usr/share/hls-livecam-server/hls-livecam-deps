@@ -1,0 +1,86 @@
+#!/bin/bash
+# hls-livecam-deps -- makes sure the livecam's Python has what it imports.
+# Run as root by hls-livecam-setup (Debian and Arch); on its own as
+# `camdash --deps`. Safe to run again: what is in place is left as it is.
+#
+# - The distro packages the service imports (flask, numpy, Pillow, psutil):
+#   checked as the service user, with the install command printed if missing.
+# - The vendored pyfakewebcam.
+# - OpenCV new enough for the detector, installed privately where the
+#   distro's is too old.
+set -u
+
+YELLOW='\033[1;33m'; GREEN='\033[0;32m'; RED='\033[0;31m'; NC='\033[0m'
+SHARE=/usr/share/hls-livecam-server
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "hls-livecam-deps: run it as root, or as camdash --deps" >&2
+    exit 1
+fi
+
+if [ -f /etc/arch-release ]; then
+    SVC=http
+    PKGS="flask:python-flask numpy:python-numpy PIL:python-pillow psutil:python-psutil"
+    INSTALL="pacman -S --needed"
+else
+    SVC=www-data
+    PKGS="flask:python3-flask numpy:python3-numpy PIL:python3-pil psutil:python3-psutil"
+    INSTALL="apt install"
+fi
+as_svc() { runuser -u "$SVC" -- "$@"; }
+
+rc=0
+missing=""
+for pair in $PKGS; do
+    as_svc python3 -c "import ${pair%%:*}" 2>/dev/null || missing="$missing ${pair##*:}"
+done
+if [ -n "$missing" ]; then
+    echo -e "  ${RED}Missing for $SVC's python3:${missing}${NC}"
+    echo "    $INSTALL$missing"
+    rc=1
+else
+    echo -e "  ${GREEN}flask, numpy, Pillow, psutil: present.${NC}"
+fi
+
+# pyfakewebcam ships vendored in this package (vendor/README.md); broadcast-api
+# prefers a distro copy and falls back to it, so check it WITH the vendored path.
+if PYTHONPATH="$SHARE/vendor" as_svc python3 -c "import pyfakewebcam" 2>/dev/null; then
+    echo -e "  ${GREEN}pyfakewebcam (vendored): present.${NC}"
+else
+    echo -e "  ${RED}The vendored pyfakewebcam does not import; reinstall the package.${NC}"
+    rc=1
+fi
+
+# -- OpenCV new enough for the detector --------------------------
+# YOLOv8 needs OpenCV >= 4.7. Ubuntu 24.04 and Debian 12 ship 4.6, which loads
+# the model and then fails a shape assertion on every pass: the node streams
+# and never detects. There, and only there, install a pinned
+# opencv-python-headless into a directory this package owns at runtime.
+# --no-deps: it uses the distro's numpy (4.10.0.84 runs yolov8n on Ubuntu
+# 24.04 with numpy 1.26). Re-runs keep an existing copy.
+CV_PRIVATE="$SHARE/opencv"
+CV_PIN=4.10.0.84
+SYS_CV=$(python3 -c "import cv2; print(cv2.__version__)" 2>/dev/null || echo 0)
+if python3 -c "import sys; v=[int(x) for x in sys.argv[1].split('.')[:2]]; sys.exit(0 if v >= [4, 7] else 1)" "$SYS_CV" 2>/dev/null; then
+    echo -e "  ${GREEN}OpenCV ${SYS_CV} from the distro runs the detector.${NC}"
+    rm -rf "$CV_PRIVATE"
+elif [ -f "$CV_PRIVATE/.pin-$CV_PIN" ] && PYTHONPATH="$CV_PRIVATE" python3 -c "import cv2" 2>/dev/null; then
+    chmod -R a+rX "$CV_PRIVATE"
+    echo -e "  ${GREEN}Private OpenCV $CV_PIN already installed (distro has ${SYS_CV}).${NC}"
+else
+    echo "  Distro OpenCV ${SYS_CV} cannot run YOLOv8 -- installing opencv-python-headless ${CV_PIN} for laptop-livecam only..."
+    rm -rf "$CV_PRIVATE.tmp"
+    if python3 -m pip install -q --no-deps --break-system-packages --target "$CV_PRIVATE.tmp" "opencv-python-headless==$CV_PIN" 2>/dev/null || \
+       python3 -m pip install -q --no-deps --target "$CV_PRIVATE.tmp" "opencv-python-headless==$CV_PIN"; then
+        rm -rf "$CV_PRIVATE"; mv "$CV_PRIVATE.tmp" "$CV_PRIVATE"; touch "$CV_PRIVATE/.pin-$CV_PIN"
+        # pip builds --target in a 0700 temp dir. Unreadable by the service
+        # user, the path entry is silently skipped and the service imports the
+        # distro's OpenCV 4.6 again.
+        chmod -R a+rX "$CV_PRIVATE"
+        echo -e "  ${GREEN}Private OpenCV $(PYTHONPATH="$CV_PRIVATE" python3 -c "import cv2; print(cv2.__version__)") installed.${NC}"
+    else
+        rm -rf "$CV_PRIVATE.tmp"
+        echo -e "  ${YELLOW}Could not download OpenCV (network?). Streaming will work; detection will not until this is run again.${NC}"
+    fi
+fi
+exit $rc

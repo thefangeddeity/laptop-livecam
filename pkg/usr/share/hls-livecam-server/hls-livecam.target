@@ -1,6 +1,6 @@
 [Unit]
 Description=hls-livecam -- the livecam's services, together
-# One switch for the whole livecam (camdash --start / --yield / --status).
+# One switch for the whole livecam (camdash --start / --stop / --enable / --disable).
 # Its members are the livecam services this host enabled at boot -- mediamtx
 # and broadcast-api everywhere, ffmpeg-cam where it does the capture --
 # moved under this target by hls-livecam-suite (hls-livecam.target.wants/),

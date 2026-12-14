@@ -1,0 +1,40 @@
+#!/bin/bash
+# hls-livecam-ctl -- the privileged half of camdash's livecam controls
+# (camdash --start | --stop | --restart | --enable | --disable | --yield |
+# --repair | --deps, and the [p], [o] and [r] keys). camdash runs it through
+# sudo; the sudoers rule hls-livecam-setup writes allows this one file and
+# nothing else, so switching the livecam needs no password and grants no
+# wider root access. Arguments are checked here, not in sudoers.
+set -eu
+TARGET=hls-livecam.target
+ORGANISM=cambrian.target
+SHARE=/usr/share/hls-livecam-server
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "hls-livecam-ctl: use camdash (camdash --help)" >&2
+    exit 1
+fi
+has() { systemctl cat "$1" >/dev/null 2>&1; }
+
+case "${1:-}" in
+    deps)   exec "$SHARE/hls-livecam-deps" ;;
+    repair) exec /usr/local/bin/hls-livecam-repair ;;
+esac
+if ! has "$TARGET"; then
+    echo "hls-livecam.target isn't installed -- run: sudo hls-livecam-setup" >&2
+    exit 1
+fi
+case "${1:-}" in
+    # Starting the livecam stops the organism now (Conflicts=); which one
+    # comes back after a reboot is decided by enable.
+    start)   systemctl start "$TARGET" ;;
+    stop)    systemctl stop "$TARGET" ;;
+    restart) systemctl restart "$TARGET" ;;
+    enable)
+        if has "$ORGANISM"; then systemctl disable -q "$ORGANISM"; fi
+        systemctl enable -q --now "$TARGET" ;;
+    disable|yield) systemctl disable -q --now "$TARGET" ;;
+    *)
+        echo "usage: hls-livecam-ctl start|stop|restart|enable|disable|yield|repair|deps" >&2
+        exit 2 ;;
+esac

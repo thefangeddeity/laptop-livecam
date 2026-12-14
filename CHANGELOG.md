@@ -4,6 +4,30 @@ Newest first. Entries for 7.0.2 through 7.0.11 were reconstructed from the
 release tags on 2026-10-20, having been skipped as they shipped; the older
 5.x/2.x section below is not consistently ordered and has been left as it was.
 
+## Unreleased
+
+- **camdash: one set of flags on Linux and macOS, no sudo.** `camdash --start`,
+  `--stop`, `--restart`, `--status`, `--enable`, `--disable`, `--yield`,
+  `--repair`, `--deps`, `--help`. In the monitor, `p` starts or stops the
+  livecam now and `o` turns autostart on or off; both act on
+  `hls-livecam.target` and leave nginx alone (it may serve other sites).
+- **Sudoers narrowed.** Setup used to grant the installing user passwordless
+  `systemctl start|stop|enable|disable|mask|unmask *`, which is root in all but
+  name. It now allows one root helper, `hls-livecam-ctl`, which checks its
+  arguments and touches only the livecam's units, and removes the old
+  `/etc/sudoers.d/hls-livecam-services` on upgrade. `cambrian --start` (a
+  sibling project) relied on the old rule and now asks for a password unless
+  the user has wider sudo.
+- **`hls-livecam-deps`** checks the service user's Python (flask, numpy,
+  Pillow, psutil, the vendored pyfakewebcam) and installs the private OpenCV
+  where the distro's is too old. Both setups run it; also `camdash --deps`.
+  The Debian setup's inline OpenCV step moved into it unchanged.
+- **Picture-only viewer on the livecam itself, now on Linux too.** `host.html`
+  and `/api/is-host` were macOS-only while the shared viewer already redirected
+  to them. `host.html` gains a Show / Hide switch for the feed (it applies to
+  every viewer) and says "Feed hidden for everyone" instead of showing a bare
+  black picture; its "full viewer" link opens `/llc?full`.
+
 ## 7.2.3
 
 - **Rebrand: HLS Livecam -> Laptop LiveCam.** config.env's PRODUCT_NAME had

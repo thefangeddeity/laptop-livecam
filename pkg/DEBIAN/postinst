@@ -158,7 +158,7 @@ fi
 # to see its own disk. Silence was the bug; the guard in prerm is the fix.
 MISSING_SUDOERS=""
 for f in /etc/sudoers.d/hls-livecam-dark \
-         /etc/sudoers.d/hls-livecam-services \
+         /etc/sudoers.d/hls-livecam-ctl \
          /etc/sudoers.d/camdash-smart; do
     if [ -f "$f" ]; then
         chown root:root "$f"
@@ -241,7 +241,7 @@ if [ -f "$RENAME_FLAG" ]; then
     # camdash to fail for a reason nobody can see.
     LOST=""
     for f in /etc/sudoers.d/hls-livecam-dark \
-             /etc/sudoers.d/hls-livecam-services \
+             /etc/sudoers.d/hls-livecam-ctl \
              /etc/sudoers.d/camdash-smart; do
         [ -f "$f" ] || LOST="$LOST $(basename "$f")"
     done

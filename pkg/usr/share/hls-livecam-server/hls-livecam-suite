@@ -6,7 +6,8 @@
 # The camera suite: the livecam and cambrian-perception share the camera and
 # never run together. Starting either stops the other, and the stopped one
 # stays off -- across reboots -- until it is started again:
-#   camdash --start    the livecam takes the camera (the organism stops)
+#   camdash --start    the livecam takes the camera now (the organism stops)
+#   camdash --enable   ... and comes back at boot
 #   camdash --yield    the livecam stops and stays off at boot
 #   cambrian --start   the same, from the organism's side
 set -eu
@@ -33,4 +34,4 @@ done
 if systemctl cat cambrian.target >/dev/null 2>&1; then systemctl disable -q cambrian.target; fi
 systemctl enable -q hls-livecam.target
 systemctl start hls-livecam.target
-echo "  hls-livecam.target: one switch for the livecam (camdash --start | --yield | --status)"
+echo "  hls-livecam.target: one switch for the livecam (camdash --start | --stop | --enable | --disable | --status)"

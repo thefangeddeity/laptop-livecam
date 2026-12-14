@@ -33,8 +33,15 @@ Then open `http://<the-machine>:8080/llc`.
 ```
 hls-livecam-setup     # configure the node (run once, as root)
 camdash               # terminal monitor
-livecam start|stop|restart|status
+camdash --start | --stop | --restart | --status
+camdash --enable | --disable    # start at boot or not (and start/stop now)
+camdash --repair | --deps       # restart the pipeline; check its Python
+camdash --help
 ```
+
+The same `camdash` flags work on Linux and macOS, and none needs `sudo`.
+In the monitor, `p` starts or stops the livecam now and `o` turns autostart
+on or off.
 
 ## Layout
 

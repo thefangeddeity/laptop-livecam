@@ -253,6 +253,14 @@ echo "options v4l2loopback devices=1 video_nr=10 card_label=\"hls-livecam-loop\"
 modprobe v4l2loopback devices=1 video_nr=10 card_label="hls-livecam-loop" exclusive_caps=1 2>/dev/null || true
 echo "  v4l2loopback configured."
 
+# The livecam's Python: distro modules present, vendored pyfakewebcam, and an
+# OpenCV new enough for the detector (hls-livecam-deps; also camdash --deps).
+echo -e "${BOLD}Checking the livecam's Python...${NC}"
+if ! /usr/share/hls-livecam-server/hls-livecam-deps; then
+    echo -e "${RED}ERROR: the livecam's Python is incomplete (see above).${NC}"
+    exit 1
+fi
+
 # Add installing user to required groups
 SUDO_USER_NAME=$(logname 2>/dev/null || echo "$SUDO_USER")
 if [ -n "$SUDO_USER_NAME" ]; then
@@ -305,6 +313,7 @@ sed -i "s/@HOSTNAME@/$HOSTNAME_VAL/g" "$WEB_ROOT/index.html"
 # post_upgrade hook did -- so every first install served 404 at /. Found by
 # setup's own check on a clean node, 2026-11-10.
 install -m0644 /usr/share/hls-livecam-server/home.html "$WEB_ROOT/home.html"
+install -m0644 /usr/share/hls-livecam-server/host.html "$WEB_ROOT/host.html"
 
 # The header brand mark. The viewer asks for /brand.png; nothing copied it
 # there until 6.0.0, so it existed only on nodes where someone had put it
@@ -398,19 +407,18 @@ if [ -n "$SUDO_USER_NAME" ]; then
   echo "$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/sbin/smartctl" > /etc/sudoers.d/camdash-smart
   chown root:root /etc/sudoers.d/camdash-smart
   chmod 440 /etc/sudoers.d/camdash-smart
-  # [s] service toggle
-  cat > /etc/sudoers.d/hls-livecam-services << EOF
-$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/bin/systemctl start *
-$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/bin/systemctl stop *
-$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/bin/systemctl enable *
-$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/bin/systemctl disable *
-$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/bin/systemctl mask *
-$SUDO_USER_NAME ALL=(ALL) NOPASSWD: /usr/bin/systemctl unmask *
-EOF
-  chown root:root /etc/sudoers.d/hls-livecam-services
-  chmod 440 /etc/sudoers.d/hls-livecam-services
+  # camdash's livecam controls ([p] [o] [r], --start/--stop/--enable/...):
+  # one root helper, checked arguments, nothing else.
+  echo "$SUDO_USER_NAME ALL=(root) NOPASSWD: /usr/share/hls-livecam-server/hls-livecam-ctl" > /etc/sudoers.d/hls-livecam-ctl
+  chown root:root /etc/sudoers.d/hls-livecam-ctl
+  chmod 440 /etc/sudoers.d/hls-livecam-ctl
+  visudo -cf /etc/sudoers.d/hls-livecam-ctl >/dev/null || { rm -f /etc/sudoers.d/hls-livecam-ctl; echo -e "  ${RED}hls-livecam-ctl sudoers rule rejected by visudo.${NC}"; }
   echo -e "  ${GREEN}Sudoers entries written for $SUDO_USER_NAME.${NC}"
 fi
+
+# Retire the wildcard systemctl rules earlier versions wrote: they let the
+# user start or enable any unit, which is root in all but name.
+rm -f /etc/sudoers.d/hls-livecam-services
 
 # -- Studio sudoers: the service user drives its own units ------
 # The `restart broadcast-api` line is what makes the viewer's Repair feed
