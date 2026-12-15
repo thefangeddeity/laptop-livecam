@@ -6,6 +6,15 @@ release tags on 2026-10-20, having been skipped as they shipped; the older
 
 ## Unreleased
 
+- **Alerts on every node; the CPU gate now covers only the costly visuals.**
+  A CPU below the gate used to switch detection (and so alerts) off. Now the
+  detector keeps running there, slowed so the feed comes first: the tap feeds
+  it once a second, one pass per frame (`CV_DETECT_HZ` 1.0), on one OpenCV
+  thread so a forward pass can't crowd the camera encoder. The evidence
+  recorder stays off on such a CPU, so its alerts are stills. The CV render is
+  still gated. `CV_DETECT_IGNORE_GATE=1` now means full rate; an explicit
+  `CV_DETECT_HZ` wins. (macOS gets the same rule through a keyframe side tap,
+  because there the cost was the Python frame stage, not the detector.)
 - **camdash: one set of flags on Linux and macOS, no sudo.** `camdash --start`,
   `--stop`, `--restart`, `--status`, `--enable`, `--disable`, `--yield`,
   `--repair`, `--deps`, `--help`. In the monitor, `p` starts or stops the

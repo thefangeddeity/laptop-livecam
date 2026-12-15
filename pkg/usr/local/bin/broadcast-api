@@ -664,35 +664,65 @@ _detect_always_lock = threading.Lock()
 # CV_DETECT_IGNORE_GATE=1 in device.env is the route back, for a node whose
 # owner wants alerts and accepts the heat. Without one, a node that the gate
 # judges wrongly has no way to disagree.
-_detect_gate = {'at': 0.0, 'allow': True, 'why': ''}
+#
+# REVISED 2026-12-15 (requirement: "alerts should be on for all, only the
+# costly fancy bells and whistles are the gated feature"). Detection no
+# longer stops on an `unfit` CPU; it SLOWS: the tap below feeds it once a
+# second instead of five times, the detector runs one pass per frame
+# (CV_DETECT_HZ 1.0) on ONE OpenCV thread, so it cannot crowd the camera
+# encoder off the cores the feed needs. The CV render stays gated by
+# cv_capable. CV_DETECT_IGNORE_GATE=1 now means full rate; an explicit
+# CV_DETECT_HZ in device.env always wins.
+_detect_gate = {'at': 0.0, 'slow': False, 'why': ''}
 _detect_gate_lock = threading.Lock()
 
 def _detect_gate_allows():
-    """(allowed, why). Cached: the verdict is hardware, and this is called
-    on every tap iteration."""
+    """(allowed, why). Always allowed now -- alerts are on for every node.
+    What an `unfit` CPU changes is the rate; see _detect_slow()."""
+    return True, _detect_slow()[1]
+
+
+def _detect_slow():
+    """(slow, why). True on a CPU below the capability gate. Cached: the
+    verdict is hardware, and this is called on every tap iteration."""
     now = time.time()
     with _detect_gate_lock:
         if now - _detect_gate['at'] < 30.0:
-            return _detect_gate['allow'], _detect_gate['why']
+            return _detect_gate['slow'], _detect_gate['why']
     try:
         denv = _read_device_env()
         if str(denv.get('CV_DETECT_IGNORE_GATE', '')).strip().lower() \
                 in ('1', 'true', 'yes', 'on'):
-            allow, why = True, 'gate overridden by CV_DETECT_IGNORE_GATE'
+            slow, why = False, 'full rate: CV_DETECT_IGNORE_GATE is set'
         else:
             cap = _cv_capability()
             if cap.get('state') == 'unfit':
-                allow = False
-                why = ('detection is off because this CPU cannot afford it: %s'
+                slow = True
+                why = ('alerts on, detector at ~1/s on one core to spare this CPU: %s'
                        % (cap.get('reason') or 'below the capability gate'))
             else:
-                allow, why = True, ''
+                slow, why = False, ''
     except Exception as exc:
-        # A gate that cannot decide must not silently stop the detector.
-        allow, why = True, 'gate probe failed (%s)' % type(exc).__name__
+        slow, why = False, 'gate probe failed (%s)' % type(exc).__name__
     with _detect_gate_lock:
-        _detect_gate.update({'at': now, 'allow': allow, 'why': why})
-    return allow, why
+        _detect_gate.update({'at': now, 'slow': slow, 'why': why})
+    return slow, why
+
+
+def _detector_denv(denv):
+    """The detecting CVProcessor's settings: on a slow CPU, one pass a
+    second on one OpenCV thread (a forward pass otherwise spreads over every
+    core, the encoder's included)."""
+    d = dict(denv)
+    if _detect_slow()[0]:
+        if not str(denv.get('CV_DETECT_HZ', '')).strip():
+            d['CV_DETECT_HZ'] = '1.0'
+        try:
+            import cv2 as _cv2
+            _cv2.setNumThreads(1)
+        except Exception:
+            pass
+    return d
 
 
 def _detect_always_on():
@@ -1761,8 +1791,10 @@ def _write_privacy_mask(enabled):
 _DETECT_TAP_HZ = 5.0
 
 def _detect_tap_loop(det_holder):
-    period = 1.0 / _DETECT_TAP_HZ
     while not _shutting_down.is_set():
+        # Once a second on a CPU below the gate -- enough for anything that
+        # walks through a room -- five times otherwise.
+        period = 1.0 if _detect_slow()[0] else 1.0 / _DETECT_TAP_HZ
         try:
             if not _detect_always_on():
                 time.sleep(0.5)
@@ -2096,7 +2128,7 @@ def _writer_loop():
     _disp_denv = dict(denv)
     _disp_denv['CV_DETECT_ENABLED'] = '0'
     cv_proc = _cvp.CVProcessor(_disp_denv)
-    det_holder = [_cvp.CVProcessor(denv)]
+    det_holder = [_cvp.CVProcessor(_detector_denv(denv))]
     # Scene status/re-registration are detection concerns, so they read the
     # detecting instance, not the one painting pictures.
     _cv_proc = det_holder[0]
@@ -2144,7 +2176,7 @@ def _writer_loop():
                     det_holder[0].stop()
                 except Exception:
                     pass
-                det_holder[0] = _cvp.CVProcessor(denv)
+                det_holder[0] = _cvp.CVProcessor(_detector_denv(denv))
                 _cv_proc = det_holder[0]
                 cv_proc.set_hud_source(det_holder[0])
                 print('broadcast-api: CV model reset (reloaded)', flush=True)
@@ -2218,7 +2250,10 @@ def _writer_loop():
             # possible consumer. Narrow on purpose: this closes the waste the
             # gate introduced without quietly redefining what the switch
             # means.
-            if not _low_power_on() and _detect_gate_allows()[0]:
+            # 2026-12-15: detection now runs on every node, but a CPU below
+            # the gate still cannot afford this encode next to the feed's own
+            # -- the feed comes first -- so there its alerts are stills.
+            if not _low_power_on() and not _detect_slow()[0]:
                 _to_rec(raw)
             _rec_prune()
 
