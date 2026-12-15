@@ -29,3 +29,4 @@ models/*.onnx
 # HUD prints the node's tailnet address. See the macos branch commit "Take the
 # camera out of the public repo" -- this is a PUBLIC repo.
 screenshots/
+PENDING.md
