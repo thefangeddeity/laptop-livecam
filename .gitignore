@@ -84,3 +84,5 @@ GUI-ARCHITECTURE-*.md
 # feed and no HUD is fine; add it with `git add -f` and look at it first.
 screenshots/
 !screenshots/*.md
+HANDOFF.md
+PENDING.md
