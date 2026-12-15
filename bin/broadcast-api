@@ -2821,9 +2821,14 @@ def _writer_loop():
                     proc = _start_cv_publisher('show')
                 else:
                     proc = _start_combined_av_publisher(eff)
+            # On a CPU below the gate, detection does NOT pull Show through
+            # the Python frame stage: that stage, not the detector, is what
+            # cost amira ~110% of a core. The side tap (_detect_tap_loop)
+            # feeds the detector from the published stream instead.
             elif spawn_mode == 'cv' or (
                     spawn_mode in ('show', 'hide')
-                    and (_cv_blur_mode or _detect_always_on())):
+                    and (_cv_blur_mode
+                         or (_detect_always_on() and not _detect_slow()[0]))):
                 proc = _start_cv_publisher(spawn_mode)
             else:
                 proc = _start_combined_av_publisher(spawn_mode)
@@ -4500,6 +4505,9 @@ def pipeline():
         # does nothing is the same failure as a lamp that cannot go out.
         'detect_gated': (not _dgate[0]),
         'detect_gate_reason': _dgate[1],
+        # Which route feeds the detector: the Python frame stage, or the
+        # keyframe side tap a CPU below the gate uses instead.
+        'detect_tap': _detect_tap_proc is not None,
         'snapshot_at': _last_send_at(),
         'cv_capable':    _cap['state'],
         'cv_capability': _cap,
@@ -5095,6 +5103,97 @@ except Exception as _exc:
     print(f'broadcast-api: terminal unavailable: {_exc}', file=sys.stderr, flush=True)
 
 
+# ── DETECTOR SIDE TAP ───────────────────────────────────────────────────────
+#
+# Alerts on a CPU below the gate, without the Python frame stage. Measured on
+# amira (i5-3210M, 2012): routing Show through Python so the detector could
+# see frames took the node from ~35% to ~143% CPU and dropped frames for
+# viewers -- the detector itself, once a second, was the cheap part.
+#
+# So the picture stays on the one-ffmpeg combined publisher, and this reads
+# the node's OWN published RTSP back, decoding KEYFRAMES ONLY
+# (-skip_frame nokey). The combined publisher cuts one keyframe per second
+# (-g = framerate), so that is one decoded picture a second with no work
+# spent on the frames in between. Each one goes to CVProcessor.observe() --
+# detection, evidence accumulation and the notifier, no rendering.
+#
+# Runs only when it is the sole route to the detector: detection on, the CPU
+# below the gate, Show (Hide publishes generated black, nothing to see), and
+# no CV publisher alive (that one feeds its own processor).
+_detect_tap_proc = None
+
+
+def _detect_tap_wanted():
+    return (_detect_always_on() and _detect_slow()[0]
+            and _effective_mode() == 'show' and not _cv_blur_mode
+            and _cv_proc_instance is None)
+
+
+def _detect_tap_loop():
+    global _detect_tap_proc
+    import cv_processor as _cvp
+    ff = None
+    backoff = 2.0
+    url = 'rtsp://127.0.0.1:%s/cam' % RTSP_PORT
+    n = FRAME_W * FRAME_H * 3
+
+    def _stop():
+        global _detect_tap_proc
+        nonlocal ff
+        if ff is not None:
+            try: _kill_hard(ff)
+            except Exception: pass
+            ff = None
+        if _detect_tap_proc is not None:
+            try: _detect_tap_proc.stop()
+            except Exception: pass
+            _detect_tap_proc = None
+
+    while True:
+        try:
+            if not _detect_tap_wanted():
+                if ff is not None:
+                    print('broadcast-api: detector tap stopped', file=sys.stderr, flush=True)
+                _stop()
+                time.sleep(2.0)
+                continue
+            if ff is None:
+                cfg = dict(_cfg)
+                cfg['CV_DETECT_ENABLED'] = '1'
+                _detect_tap_proc = _cvp.CVProcessor(cfg)
+                ff = subprocess.Popen([
+                    FFMPEG, '-hide_banner', '-loglevel', 'error',
+                    '-rtsp_transport', 'tcp', '-skip_frame', 'nokey',
+                    '-i', url, '-an',
+                    '-vf', 'scale=%d:%d' % (FRAME_W, FRAME_H),
+                    '-fps_mode', 'passthrough',
+                    '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
+                ], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                   stderr=_open_ffmpeg_log(), bufsize=0)
+                print('broadcast-api: detector tap reading keyframes from %s' % url,
+                      file=sys.stderr, flush=True)
+            raw = _read_exact_deadline(ff.stdout, n, 5.0)
+            if raw is None:
+                # Stream gone (publisher restarting, mode switch): retire and
+                # come back after a short wait rather than spinning.
+                _stop()
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+                continue
+            backoff = 2.0
+            p = _detect_tap_proc
+            p.set_foveal(True)       # MOG2: what gives each detection its motion score
+            p.set_motion_alerts('motion' in _read_notify_classes())
+            _r = _read_detect_roi()
+            p.set_roi((_r['x'], _r['y'], _r['w'], _r['h']) if _r else None)
+            p.observe(np.frombuffer(raw, np.uint8).reshape(FRAME_H, FRAME_W, 3))
+        except Exception as exc:
+            print('broadcast-api: detector tap error: %s: %s' % (type(exc).__name__, exc),
+                  file=sys.stderr, flush=True)
+            _stop()
+            time.sleep(5.0)
+
+
 def _serve_self_host():
     """This node's own tailnet name, e.g. 'amira.example.ts.net', or ''."""
     r = _tailscale(['status', '--json'])
@@ -5261,6 +5360,11 @@ if __name__ == '__main__':
         target=_mic_publisher_loop,
         daemon=True,
         name='mic-publisher',
+    ).start()
+    threading.Thread(
+        target=_detect_tap_loop,
+        daemon=True,
+        name='detect-tap',
     ).start()
     # HTTPS is what RTC needs; keep it repaired, not just configured.
     threading.Thread(
