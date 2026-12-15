@@ -374,36 +374,53 @@ _detect_always = _read_detect_always()
 #
 # CV_DETECT_IGNORE_GATE=1 in the config is the route back, for a machine whose
 # owner wants alerts and accepts the cost.
-_detect_gate = {'at': 0.0, 'allow': True, 'why': ''}
+#
+# REVISED 2026-12-15 (requirement: "alerts should be on for all, only the
+# costly fancy bells and whistles are the gated feature"). Detection no
+# longer stops on an `unfit` CPU; it SLOWS to about one pass a second, which
+# still catches anything that walks through the room, while the CV render
+# stays gated by cv_capable. CV_DETECT_IGNORE_GATE=1 now means full rate;
+# an explicit CV_DETECT_INTERVAL in the config always wins.
+_detect_gate = {'at': 0.0, 'slow': False, 'why': ''}
 _detect_gate_lock = threading.Lock()
 
 
 def _detect_gate_allows():
-    """(allowed, why). Cached: the verdict is hardware, and the detector tap
-    asks on every iteration."""
+    """(allowed, why). Detection is ALWAYS allowed now -- alerts are on for
+    every node (requirement, 2026-12-15: "alerts should be on for all, only
+    the costly fancy bells and whistles are the gated feature"). What an
+    `unfit` CPU changes is the RATE, see _detect_slow(). `why` says so, so
+    the panel can tell the operator rather than leave them guessing."""
+    slow, why = _detect_slow()
+    return True, why
+
+
+def _detect_slow():
+    """(slow, why). True on a CPU below the capability gate: the detector
+    then runs about once a second instead of every CV_DETECT_INTERVAL
+    frames. Cached: the verdict is hardware, and the tap asks often."""
     now = time.time()
     with _detect_gate_lock:
         if now - _detect_gate['at'] < 30.0:
-            return _detect_gate['allow'], _detect_gate['why']
+            return _detect_gate['slow'], _detect_gate['why']
     try:
         cfg = _read_config()
         if str(cfg.get('CV_DETECT_IGNORE_GATE', '')).strip().lower() \
                 in ('1', 'true', 'yes', 'on'):
-            allow, why = True, 'gate overridden by CV_DETECT_IGNORE_GATE'
+            slow, why = False, 'full rate: CV_DETECT_IGNORE_GATE is set'
         else:
             cap = _cv_capability()
             if cap.get('state') == 'unfit':
-                allow = False
-                why = ('detection is off because this CPU cannot afford it: %s'
+                slow = True
+                why = ('alerts on, detector at ~1/s to spare this CPU: %s'
                        % (cap.get('reason') or 'below the capability gate'))
             else:
-                allow, why = True, ''
+                slow, why = False, ''
     except Exception as exc:
-        # A gate that cannot decide must not silently stop the detector.
-        allow, why = True, 'gate probe failed (%s)' % type(exc).__name__
+        slow, why = False, 'gate probe failed (%s)' % type(exc).__name__
     with _detect_gate_lock:
-        _detect_gate.update({'at': now, 'allow': allow, 'why': why})
-    return allow, why
+        _detect_gate.update({'at': now, 'slow': slow, 'why': why})
+    return slow, why
 
 
 def _detect_always_on():
@@ -1698,6 +1715,10 @@ def _start_cv_publisher(mode='cv'):
     _proc_cfg = dict(_cfg)
     if not _detect_always_on():
         _proc_cfg['CV_DETECT_ENABLED'] = '0'
+    elif _detect_slow()[0] and not str(_cfg.get('CV_DETECT_INTERVAL', '')).strip():
+        # About once a second on a CPU below the gate: alerts stay on, and
+        # the detector stops being the hottest thing on an old machine.
+        _proc_cfg['CV_DETECT_INTERVAL'] = str(max(1, int(fr)))
     proc = _cvp.CVProcessor(_proc_cfg)
     _cv_proc_instance = proc
 
