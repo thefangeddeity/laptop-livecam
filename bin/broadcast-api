@@ -3814,7 +3814,9 @@ def snapshot_post():
     means "the room unless somebody picked a different view", when both land
     in the same private chat.
     """
-    proc = _cv_proc_instance
+    # The side tap's processor carries the notifier on a CPU below the
+    # gate, where no CV publisher exists in Show.
+    proc = _cv_proc_instance or _detect_tap_proc
     n = getattr(proc, '_notifier', None) if proc is not None else None
     if n is None or not n.enabled:
         return 'notifications are not set up', 409
@@ -5121,6 +5123,7 @@ except Exception as _exc:
 # below the gate, Show (Hide publishes generated black, nothing to see), and
 # no CV publisher alive (that one feeds its own processor).
 _detect_tap_proc = None
+_tap_n = [0]
 
 
 def _detect_tap_wanted():
@@ -5133,6 +5136,7 @@ def _detect_tap_loop():
     global _detect_tap_proc
     import cv_processor as _cvp
     ff = None
+    first = True
     backoff = 2.0
     url = 'rtsp://127.0.0.1:%s/cam' % RTSP_PORT
     n = FRAME_W * FRAME_H * 3
@@ -5160,6 +5164,19 @@ def _detect_tap_loop():
             if ff is None:
                 cfg = dict(_cfg)
                 cfg['CV_DETECT_ENABLED'] = '1'
+                # One pass per keyframe, never more: at the default 1.5 Hz the
+                # detector re-scored the same picture half the time.
+                if not str(_cfg.get('CV_DETECT_HZ', '')).strip():
+                    cfg['CV_DETECT_HZ'] = '1.0'
+                # And on ONE core. OpenCV spreads a forward pass over every
+                # core, which on a 2-core machine is the camera encoder's
+                # cores too -- the feed (RTSP above all) comes first, and a
+                # detection a few hundred ms later costs nobody anything.
+                try:
+                    import cv2 as _cv2
+                    _cv2.setNumThreads(1)
+                except Exception:
+                    pass
                 _detect_tap_proc = _cvp.CVProcessor(cfg)
                 ff = subprocess.Popen([
                     FFMPEG, '-hide_banner', '-loglevel', 'error',
@@ -5172,10 +5189,23 @@ def _detect_tap_loop():
                    stderr=_open_ffmpeg_log(), bufsize=0)
                 print('broadcast-api: detector tap reading keyframes from %s' % url,
                       file=sys.stderr, flush=True)
-            raw = _read_exact_deadline(ff.stdout, n, 5.0)
+                first = True
+            # The FIRST picture takes ~5.3s on amira -- ffmpeg probes the RTSP
+            # stream before it emits anything -- and one a second after that.
+            # A single 5s bound killed every tap just before its first frame.
+            _t_read = time.monotonic()
+            raw = _read_exact_deadline(ff.stdout, n, 20.0 if first else 5.0)
+            first = False
+            _t_read = time.monotonic() - _t_read
             if raw is None:
                 # Stream gone (publisher restarting, mode switch): retire and
-                # come back after a short wait rather than spinning.
+                # come back after a short wait rather than spinning. Say
+                # which -- a tap that quietly restarts forever is a lamp that
+                # cannot go out.
+                rc = ff.poll()
+                print('broadcast-api: detector tap lost the stream (%s); retry in %.0fs'
+                      % ('ffmpeg exited %s' % rc if rc is not None else 'no keyframe in time',
+                         backoff), file=sys.stderr, flush=True)
                 _stop()
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 30.0)
@@ -5186,7 +5216,13 @@ def _detect_tap_loop():
             p.set_motion_alerts('motion' in _read_notify_classes())
             _r = _read_detect_roi()
             p.set_roi((_r['x'], _r['y'], _r['w'], _r['h']) if _r else None)
+            _t_obs = time.monotonic()
             p.observe(np.frombuffer(raw, np.uint8).reshape(FRAME_H, FRAME_W, 3))
+            _t_obs = time.monotonic() - _t_obs
+            _tap_n[0] += 1
+            if os.path.exists(os.path.join(STATE_DIR, 'tap-trace')) or _tap_n[0] % 300 == 1:
+                print('broadcast-api: detector tap frame %d: waited %.2fs, observe %.2fs'
+                      % (_tap_n[0], _t_read, _t_obs), file=sys.stderr, flush=True)
         except Exception as exc:
             print('broadcast-api: detector tap error: %s: %s' % (type(exc).__name__, exc),
                   file=sys.stderr, flush=True)
