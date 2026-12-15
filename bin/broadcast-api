@@ -5074,12 +5074,31 @@ except Exception as _exc:
     print(f'broadcast-api: terminal unavailable: {_exc}', file=sys.stderr, flush=True)
 
 
+def _serve_self_host():
+    """This node's own tailnet name, e.g. 'amira.example.ts.net', or ''."""
+    r = _tailscale(['status', '--json'])
+    if not (r and r.returncode == 0):
+        return ''
+    try:
+        return ((json.loads(r.stdout or '{}').get('Self') or {})
+                .get('DNSName') or '').rstrip('.').lower()
+    except Exception:
+        return ''
+
+
 def _serve_handlers():
-    """Current path -> proxy target, from tailscaled's own structured output.
+    """Current path -> proxy target for THIS node's name, from tailscaled's
+    own structured output.
 
     `serve status --json` rather than the text table: the table is laid out
     for a person and changes shape with the terminal, while this is the
     daemon stating its own configuration.
+
+    Only this node's own hostname counts. Serve keeps config per hostname,
+    and a machine that was renamed keeps the old name's block forever:
+    amira carried a dead `amira-1` block with https+insecure targets next to
+    its live `amira` one, and merging the two let whichever came last decide
+    what the guard believed.
     """
     r = _tailscale(['serve', 'status', '--json'])
     if not (r and r.returncode == 0):
@@ -5088,12 +5107,26 @@ def _serve_handlers():
         d = json.loads(r.stdout or '{}')
     except Exception:
         return None
+    me = _serve_self_host()
     out = {}
-    for _host, cfg in (d.get('Web') or {}).items():
+    for host, cfg in (d.get('Web') or {}).items():
+        if me and host.split(':')[0].lower() != me:
+            continue
         for path, h in (cfg.get('Handlers') or {}).items():
             if h.get('Proxy'):
                 out[path] = h['Proxy']
     return out
+
+
+def _serve_fix_scheme(target, plain_ports):
+    """A loopback target on one of OUR plain-HTTP ports must be http://.
+    https+insecure:// there makes serve speak TLS to a server that answers
+    'Bad HTTP/0.9 request', so the page 502s -- amira's /hls did, left over
+    from a lineage that served TLS itself. Anything else is left alone."""
+    m = re.match(r'^https\+insecure://(127\.0\.0\.1|localhost):(\d+)(/.*)?$', target or '')
+    if m and int(m.group(2)) in plain_ports:
+        return 'http://127.0.0.1:%s%s' % (m.group(2), m.group(3) or '')
+    return target
 
 
 def _serve_map_file():
@@ -5134,9 +5167,24 @@ def _serve_guard_loop():
     # adds a path, remember what this node actually had whenever the config
     # is healthy, and put that back after a repair. The node is the source
     # of truth about itself.
+    plain = {port, int(_cfg.get('HLS_PORT', 8888)), 8740}
     while True:
         try:
             cur = _serve_handlers()
+            # A wrong scheme is as broken as a missing mapping, and is
+            # repaired the same way: re-set that path to the right target.
+            fixed = []
+            for path, target in sorted((cur or {}).items()):
+                good = _serve_fix_scheme(target, plain)
+                if path != '/' and good != target:
+                    rr = _tailscale(['serve', '--bg', '--set-path', path, good])
+                    if rr is not None and rr.returncode == 0:
+                        cur[path] = good
+                        fixed.append(path)
+            if fixed:
+                print('broadcast-api: tailscale serve had https+insecure on a '
+                      'plain-HTTP port, corrected %s' % ', '.join(fixed),
+                      file=sys.stderr, flush=True)
             if cur is not None and cur.get('/') == want:
                 # Healthy: record the whole mapping set, extras included.
                 try:
@@ -5145,7 +5193,7 @@ def _serve_guard_loop():
                 except Exception:
                     pass
             else:
-                r = _tailscale(['serve', '--bg', str(port)])
+                r = _tailscale(['serve', '--bg', 'http://127.0.0.1:%d' % port])
                 if r is not None and r.returncode == 0:
                     restored = []
                     try:
@@ -5154,14 +5202,15 @@ def _serve_guard_loop():
                     except Exception:
                         remembered = {}
                     for path, target in sorted(remembered.items()):
+                        target = _serve_fix_scheme(target, plain)
                         if path == '/' or (cur or {}).get(path) == target:
                             continue
                         rr = _tailscale(['serve', '--bg', '--set-path', path, target])
                         if rr is not None and rr.returncode == 0:
                             restored.append(path)
                     extra = (' and %s' % ', '.join(restored)) if restored else ''
-                    print('broadcast-api: tailscale serve was missing, restored '
-                          '/ -> :%d%s' % (port, extra), file=sys.stderr, flush=True)
+                    print('broadcast-api: tailscale serve was missing or wrong, '
+                          'restored / -> :%d%s' % (port, extra), file=sys.stderr, flush=True)
                 else:
                     why = (r.stderr.strip() if r is not None and r.stderr
                            else 'tailscale unavailable')
