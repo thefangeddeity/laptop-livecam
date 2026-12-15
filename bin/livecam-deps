@@ -69,6 +69,15 @@ if ! "$PY" -B -c "import cv2" 2>/dev/null; then
   "$PY" -m pip install -q --only-binary=:all: --no-deps opencv-python-headless \
     || echo -e "  ${Y}opencv: no wheel for this Mac/Python -- CV and detection stay off${N}"
 fi
+if ! "$PY" -B -c "import PySide6.QtWidgets" 2>/dev/null; then
+  # camdash-gui only; the camera and streaming stack never imports it. A
+  # rebuilt .venv on amira (2026-12-15) came back without it, and the GUI
+  # died on launch. Essentials is the part camdash-gui uses (~100 MB, not
+  # the full ~400 MB PySide6 with the add-ons).
+  echo "  installing: PySide6-Essentials"
+  "$PY" -m pip install -q --only-binary=:all: PySide6-Essentials \
+    || echo -e "  ${Y}PySide6: no wheel for this Mac/Python -- camdash-gui stays off; camdash works${N}"
+fi
 "$PY" -B -c "import flask, numpy, PIL, psutil" \
   && echo -e "  deps: ${G}ok${N} (flask, numpy, pillow, psutil$("$PY" -B -c 'import cv2' 2>/dev/null && echo ', opencv'))"
 
