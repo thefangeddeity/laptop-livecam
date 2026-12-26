@@ -32,7 +32,7 @@ from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QFont, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
+    QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from . import probes, tokens as T
@@ -84,9 +84,17 @@ class SystemPanel(Panel):
         for m in (self.cpu, self.mem, self.swap, self.load):
             self.add(m)
         self.ram = StatRow("RAM free")
-        self.temp = StatRow("CPU temp")
         self.add(self.ram)
-        self.add(self.temp)
+        # CPU temp is only a row where it can be read: macOS has no sensor
+        # API without root, and a row that reads "—" forever is a lamp that
+        # cannot light. Same reason the SMART panel went (internal SSDs give
+        # smartctl nothing): its slot is Detection now. Disk write is the one
+        # disk fact that changes.
+        self.temp = StatRow("CPU temp")
+        if cd._cpu_temp() != "?":
+            self.add(self.temp)
+        self.write = StatRow("Disk write")
+        self.add(self.write)
 
     def update_from(self, snap):
         cores = snap.get("cores", 1) or 1
@@ -103,77 +111,184 @@ class SystemPanel(Panel):
         # not faked.
         self.temp.set("—" if t == "?" else f"{t}°C",
                       T.TEXT_MUTED if t == "?" else T.TEXT)
-
-
-class DiskPanel(Panel):
-    def __init__(self):
-        super().__init__("Disk / SMART")
-        self.disk = StatRow("Disk")
-        self.assess = StatusRow("Assess")
-        self.risk = StatusRow("Risk")
-        self.realloc = StatRow("Realloc")
-        self.pending = StatRow("Pending")
-        self.uncorr = StatRow("Uncorr")
-        self.temp = StatRow("Temp")
-        self.write = StatRow("Write")
-        for w in (self.disk, self.assess, self.risk, self.realloc,
-                  self.pending, self.uncorr, self.temp, self.write):
-            self.add(w)
-
-    def update_from(self, snap):
-        si = {}
-        for entry in snap.get("smart", []):
-            if ":" in entry:
-                k, _, v = entry.partition(":")
-                si[k.strip()] = v.strip()
-
-        # Model name, not the device node — `/dev/disk2` is the same fact in a
-        # worse format, and Windows shows the drive.
-        self.disk.set(snap.get("disk_model") or si.get("DISK", "?"))
-        na = si.get("SMART", "") in ("N/A", "NO ACCESS")
-
-        if na:
-            # macOS internal SSDs don't expose SMART to smartctl; degrade to the
-            # OFFLINE token rather than showing a false PASSED.
-            self.assess.set(si.get("SMART", "N/A"), "N/A")
-            self.risk.set("N/A", "N/A")
-        else:
-            assess = si.get("HEALTH", "?")
-            self.assess.set(assess, "PASSED" if assess == "PASSED" else "ERROR")
-
-            def _n(key):
-                try:
-                    return int(si.get(key, "x"))
-                except ValueError:
-                    return 0
-
-            realloc, pending, uncorr = _n("REALLOC"), _n("PENDING"), _n("UNCORR")
-            if realloc > 100 or pending > 0 or uncorr > 0:
-                self.risk.set("HIGH", "HIGH")
-            elif realloc > 0:
-                self.risk.set("WARN", "WARN")
-            else:
-                self.risk.set("OK", "OK")
-
-        self.realloc.set(si.get("REALLOC", "N/A"))
-        self.pending.set(si.get("PENDING", "N/A"))
-        self.uncorr.set(si.get("UNCORR", "N/A"))
-        t = si.get("DISK TEMP", "?")
-        self.temp.set(t if t not in ("?", "UNKNOWN") else "—")
         self.write.set(f"{snap.get('disk', 0.0):.2f} MB/s")
 
 
+# Words for the stored alert classes. The server keeps them unexpanded
+# ('living' = every animate class the model emits), so this reads the same
+# keys the viewer's checkboxes write.
+_CLASS_WORDS = {"living": "everything alive", "human": "people", "cat": "cats",
+                "dog": "dogs", "bird": "birds", "other": "other animals",
+                "plant": "plants", "motion": "any motion"}
+
+
+def _classes_text(raw):
+    keys = [k.strip() for k in (raw or "").split(",") if k.strip()]
+    if not keys:
+        return "nothing"
+    if "living" in keys:
+        keys = ["living"] + [k for k in keys if k not in
+                             ("living", "human", "cat", "dog", "bird", "other")]
+    return ", ".join(_CLASS_WORDS.get(k, k) for k in keys)
+
+
+class DetectionPanel(Panel):
+    """What the camera is watching for, and how hard it can afford to look.
+
+    Every value comes from the server's own answers (/api/pipeline,
+    /api/detect-always, /api/notify-classes, /api/low-power) -- the GUI never
+    guesses the detector's state from which processes happen to exist.
+    """
+
+    def __init__(self, win):
+        super().__init__("Detection")
+        self.win = win
+        self.state = StatusRow("Detection")
+        self.classes = StatRow("Alerts for")
+        self.rate = StatRow("Rate")
+        self.cv = StatusRow("CV render")
+        self.lowp = StatusRow("Low power")
+        for w in (self.state, self.classes, self.rate, self.cv, self.lowp):
+            self.add(w)
+        self.why = QLabel("")
+        self.why.setObjectName("Hint")
+        self.why.setFont(_font(T.T_HINT))
+        self.why.setWordWrap(True)
+        self.why.hide()      # only takes a line when it has something to say
+        self.add(self.why)
+
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.b_detect = QPushButton("Detection")
+        self.b_detect.setProperty("density", "compact")
+        self.b_detect.setToolTip("Turn detection and alerts on or off for this node")
+        self.b_detect.clicked.connect(self._toggle_detect)
+        self.b_low = QPushButton("Low power")
+        self.b_low.setProperty("density", "compact")
+        self.b_low.setToolTip("Stop the CV render, detection, the recorder and room audio "
+                              "on a machine that cannot keep up")
+        self.b_low.clicked.connect(self._toggle_low)
+        self.b_snap = QPushButton("Snapshot to chat")
+        self.b_snap.setProperty("density", "compact")
+        self.b_snap.setToolTip("Send the detector's current picture to the alert chat now")
+        self.b_snap.clicked.connect(self._snapshot)
+        for b in (self.b_detect, self.b_low, self.b_snap):
+            row.addWidget(b)
+        row.addStretch(1)
+        self.add_layout(row)
+        self._note = ""
+
+    def _refresh(self, _=None):
+        self.win.slow.refresh_now()
+
+    def _toggle_detect(self):
+        on = self.win.last.get("detect_always") == "true"
+        probes.run_async(probes.set_detect, not on, done=self._refresh)
+
+    def _toggle_low(self):
+        pipe = self.win.last.get("pipeline") or {}
+        on = bool(pipe.get("low_power"))
+        if not on and not confirm(self.win, "Low power",
+                                  "Low power stops the CV render, detection (so alerts), "
+                                  "the evidence recorder and room audio.\nTurn it on?"):
+            return
+        probes.run_async(probes.set_low_power, not on, done=self._refresh)
+
+    def _snapshot(self):
+        self._note = "sending…"
+        self.why.setText(self._note)
+        self.why.show()
+
+        def done(res):
+            code, text = res if isinstance(res, tuple) else (None, "")
+            self._note = ("sent to the chat" if code == 200 else
+                          "notifications are not set up on this node" if code == 409 else
+                          f"not sent: {text or code}")
+            self._refresh()
+        probes.run_async(probes.send_snapshot, done=done)
+
+    def update_from(self, snap):
+        pipe = snap.get("pipeline")
+        det = snap.get("detect_always", "?")
+        svc = snap.get("svc", False)
+        if pipe is None or det == "?":
+            for r in (self.state, self.cv, self.lowp):
+                r.set("unknown", "UNKNOWN")
+            self.rate.set("—", T.TEXT_MUTED)
+            self.classes.set("—", T.TEXT_MUTED)
+            self.why.setText("the server is not answering")
+            self.why.show()
+            for b in (self.b_detect, self.b_low, self.b_snap):
+                b.setEnabled(False)
+            return
+        low = bool(pipe.get("low_power"))
+        on = det == "true" and not low
+        self.state.set("on" if on else "off", "UP" if on else "OFF")
+        self.classes.set(_classes_text(snap.get("notify_classes")))
+        reason = pipe.get("detect_gate_reason") or ""
+        if not on:
+            self.rate.set("off (low power)" if low else "off", T.TEXT_MUTED)
+        elif reason.startswith("alerts on"):
+            self.rate.set("~1/s (older CPU)", T.WARN)
+        else:
+            self.rate.set("full")
+        cap = pipe.get("cv_capable", "unknown")
+        self.cv.set({"ok": "available", "unfit": "not on this CPU"}.get(cap, "unknown"),
+                    {"ok": "OK", "unfit": "OFF"}.get(cap, "UNKNOWN"))
+        self.lowp.set("on" if low else "off", "WARN" if low else "OFF")
+        hint = self._note or (reason if on and reason else "")
+        self.why.setText(hint)
+        self.why.setVisible(bool(hint))
+        self._note = ""
+        _toggle_style(self.b_detect, on)
+        _toggle_style(self.b_low, low)
+        self.b_detect.setEnabled(svc and not low)
+        self.b_low.setEnabled(svc)
+        self.b_snap.setEnabled(svc and on)
+
+
 class ProcessPanel(Panel):
+    """As many process rows as the column has room for, never a fixed count.
+
+    This was a fixed 24 rows sized to a 900px window -- and a fixed list sets
+    the WINDOW's minimum height: 939px once the pipeline panel grew, on a
+    fleet with an 800px-tall screen (amira), so the bottom bar sat off-screen.
+    Rows now live in a box that claims no height of its own; on every resize
+    the panel shows only the rows that fit. The busiest processes are at the
+    top, so a short column loses the idle tail first.
+    """
+
+    MAX_ROWS = 24
+
     def __init__(self):
         super().__init__("Processes")
-        # run-8 §4: fill the column at default geometry (measured ~24 rows fit
-        # in the 900px-tall default window without a scrollbar; Panel has none).
         self.rows = []
-        for _ in range(24):
+        box = QWidget()
+        # Ignored: the layout never sizes the column from the list, which is
+        # what lets the window shrink to the screen.
+        box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Ignored)
+        box.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        for _ in range(self.MAX_ROWS):
             r = StatRow("—")
-            self.add(r)
+            lay.addWidget(r)
             self.rows.append(r)
-        self.add_stretch()
+        lay.addStretch(1)
+        self._box = box
+        self.body.addWidget(box, 1)
+        self._fit()
+
+    def _fit(self):
+        row_h = max(1, self.rows[0].sizeHint().height() + 6)
+        n = max(3, min(self.MAX_ROWS, self._box.height() // row_h))
+        for i, r in enumerate(self.rows):
+            r.setVisible(i < n)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
 
     def update_from(self, snap):
         procs = snap.get("procs", [])
@@ -253,20 +368,25 @@ class FeedPanel(Panel):
         strip.addSpacing(GUTTER)
         strip.addWidget(Divider(vertical=True))
         strip.addSpacing(GUTTER)
+        # The server's modes, the viewer's words: Show / CV / Hide. Blur is a
+        # separate latching switch (/api/blur-mode), not a mode. This strip
+        # used to send `cloak` for Blur -- which the server now maps to CV --
+        # and B&W posted to /api/bw-mode, now an alias of Blur, while only
+        # enabling itself in a mode the server no longer reports.
         self.b_show = _compact(QPushButton("Show"))
-        self.b_blur = _compact(QPushButton("Blur"))
+        self.b_cv = _compact(QPushButton("CV"))
         self.b_hide = _compact(QPushButton("Hide"))
         self.b_hide.setObjectName("Guarded")
-        for b, m in ((self.b_show, "show"), (self.b_blur, "cloak"), (self.b_hide, "hide")):
+        for b, m in ((self.b_show, "show"), (self.b_cv, "cv"), (self.b_hide, "hide")):
             b.clicked.connect(lambda _=False, mode=m: self._set_mode(mode))
             strip.addWidget(b)
 
-        # "&&" — Qt eats a single & as a mnemonic marker and would render "BW".
-        self.bw = _compact(QPushButton("B&&W"))
-        self.bw.setCheckable(True)   # a latching key, like Blur beside it
-        self.bw.clicked.connect(self._toggle_bw)
+        self.b_blur = _compact(QPushButton("Blur"))
+        self.b_blur.setCheckable(True)
+        self.b_blur.setToolTip("Blur the picture for every viewer (the detector still sees it)")
+        self.b_blur.clicked.connect(self._toggle_blur)
         strip.addSpacing(GUTTER)
-        strip.addWidget(self.bw)
+        strip.addWidget(self.b_blur)
 
         self.sup_status = QLabel("")
         self.sup_status.setObjectName("Hint")
@@ -277,14 +397,8 @@ class FeedPanel(Panel):
         strip.addStretch(1)
         strip.addWidget(Divider(vertical=True))
         strip.addSpacing(GUTTER)
-        # Call and Buzz sit together: the same gesture at two volumes. Buzz
-        # shakes a viewer already open, Call summons someone who is not.
-        # Disabled until a call backend exists -- named, not faked.
-        self.b_call = _compact(QPushButton("Call"))
-        self.b_call.setObjectName("Call")
-        self.b_call.setEnabled(False)
-        self.b_call.setToolTip("Call a viewer — not wired yet")
-        strip.addWidget(self.b_call)
+        # Call is gone until RTC calls exist: a disabled key with "not wired
+        # yet" on it was a promise on the panel, not a control.
         self.b_buzz = _compact(QPushButton("Buzz"))
         self.b_buzz.setObjectName("Buzz")
         self.b_buzz.clicked.connect(self._buzz)
@@ -297,8 +411,9 @@ class FeedPanel(Panel):
     def _set_mode(self, mode):
         probes.run_async(probes.set_feed_mode, mode, done=self._refresh)
 
-    def _toggle_bw(self):
-        probes.run_async(probes.toggle_bw, done=self._refresh)
+    def _toggle_blur(self):
+        probes.run_async(probes.set_blur, not self.win.last.get("blur", False),
+                         done=self._refresh)
 
     def _buzz(self):
         QGuiApplication.beep()
@@ -316,27 +431,38 @@ class FeedPanel(Panel):
 
     def update_from(self, snap):
         mode = snap.get("feed_mode", "show")
-        bw = snap.get("bw_mode", "false") == "true"
+        blur = bool(snap.get("blur", False))
         svc = snap.get("svc", False)
+        pipe = snap.get("pipeline") or {}
+        eff = pipe.get("mode_effective") or mode
 
-        # §6b naming: user-facing word is Blur; `cloak` is the API value only.
-        label = {"show": "SHOW", "cloak": "BLUR", "hide": "HIDE"}.get(mode, mode.upper())
-        if mode == "cloak" and bw:
-            label += " · B&W"
+        label = {"show": "SHOW", "cv": "CV", "hide": "HIDE"}.get(eff, eff.upper())
+        if blur and eff != "hide":
+            label += " · BLUR"
+        if pipe.get("low_power") and mode == "cv" and eff != "cv":
+            label += "  (CV paused: low power)"
         self.mode.setText(label)
 
         _toggle_style(self.b_show, svc and mode == "show")
-        _toggle_style(self.b_blur, svc and mode == "cloak")
+        _toggle_style(self.b_cv, svc and mode == "cv")
         _toggle_style(self.b_hide, svc and mode == "hide")
 
-        self.bw.blockSignals(True)
-        self.bw.setChecked(bw)
-        self.bw.blockSignals(False)
-        # B&W only means anything while Blur is active (§6b: it's a modifier).
-        self.bw.setEnabled(svc and mode == "cloak")
+        self.b_blur.blockSignals(True)
+        self.b_blur.setChecked(blur)
+        self.b_blur.blockSignals(False)
+        _toggle_style(self.b_blur, svc and blur)
 
-        for b in (self.b_show, self.b_blur, self.b_hide, self.b_buzz):
+        for b in (self.b_show, self.b_hide, self.b_blur, self.b_buzz):
             b.setEnabled(svc)
+        # CV is the costly render: say why it is unavailable rather than
+        # leaving a key that silently does nothing.
+        cap = pipe.get("cv_capable")
+        cv_ok = svc and cap != "unfit" and not pipe.get("low_power")
+        self.b_cv.setEnabled(cv_ok)
+        self.b_cv.setToolTip("CV render" if cv_ok else
+                             "CV is not available on this CPU" if cap == "unfit" else
+                             "CV is paused while Low power is on" if pipe.get("low_power") else
+                             "CV render")
         _toggle_style(self.b_feed, self.win.feed_on)
 
         busy = self.win.action_busy
@@ -381,42 +507,79 @@ class NodePanel(Panel):
 
 
 class StackPanel(Panel):
-    """Per-service stack rows.
+    """The pipeline, stage by stage, as the server MEASURED it (/api/pipeline).
 
-    run-3 §3: LIVE is reserved for on-air facts — the camera, the HLS stream, the
-    HTTP surface the family actually hits. Background services read `up`. Same
-    green on both; the word is what carries the distinction.
+    This used to read process liveness -- "ffmpeg is a process, so up" -- and
+    a capture wedged in avformat_open_input is a process too: alive, burning
+    CPU, producing nothing. /api/pipeline reports each stage from evidence
+    (frames, segments, the RTSP session), so that is what these rows show.
+    LIVE stays reserved for on-air facts (camera, HLS); background stages read
+    `up`. A stage the server could not measure reads unknown, never DOWN.
     """
 
+    _WORDS = {"ok": None, "fail": ("DOWN", "DOWN"), "pending": ("starting", "PENDING"),
+              "disabled": ("off", "OFF"), "off": ("off", "OFF")}
+
     def __init__(self):
-        super().__init__("Video")
+        super().__init__("Pipeline")
         self.cam = StatusRow("Camera")
-        self.ffmpeg = StatusRow("ffmpeg")
+        self.mediamtx = StatusRow("MediaMTX")
         self.rtsp = StatusRow("RTSP")
-        self.mediamtx = StatusRow("mediamtx")
         self.hls = StatusRow("HLS")
+        self.mic = StatusRow("Mic")
+        self.rec = StatusRow("Recording")
         self.web = StatusRow("HTTP")
-        for w in (self.cam, self.ffmpeg, self.rtsp, self.mediamtx, self.hls, self.web):
+        for w in (self.cam, self.mediamtx, self.rtsp, self.hls, self.mic, self.rec, self.web):
             self.add(w)
         self.fps = StatRow("FPS")
         self.add(self.fps)
+        self.detail = QLabel("")
+        self.detail.setObjectName("Hint")
+        self.detail.setFont(_font(T.T_HINT))
+        self.detail.setWordWrap(True)
+        self.detail.hide()
+        self.add(self.detail)
+
+    def _stage(self, row, value, on_air):
+        if value is None:
+            row.set("unknown", "UNKNOWN")
+            return
+        w = self._WORDS.get(str(value).lower())
+        if w is None:
+            row.set("LIVE" if on_air else "up", "LIVE" if on_air else "UP")
+        else:
+            row.set(*w)
 
     def update_from(self, snap):
         svc = snap.get("svc", False)
-        v4l2 = snap.get("v4l2", False)
-
-        # on-air facts -> LIVE
-        self.cam.set("LIVE" if (v4l2 and svc) else "FOUND" if v4l2 else "NONE")
-        hls = snap.get("hls", "UNKNOWN")
-        self.hls.set(hls)
-        self.web.set("LIVE" if snap.get("nginx") else "DOWN")
-
-        # background services -> up
-        self.ffmpeg.set("up" if snap.get("ff") else "DOWN")
-        self.rtsp.set("up" if snap.get("rtsp") else "DOWN")
-        self.mediamtx.set("up" if snap.get("mm") else "DOWN")
-
+        pipe = snap.get("pipeline")
+        if pipe is None:
+            for r in (self.cam, self.mediamtx, self.rtsp, self.hls, self.mic, self.rec):
+                r.set("unknown", "UNKNOWN")
+            self.web.set("DOWN" if not snap.get("api") else "no answer",
+                         "DOWN" if not snap.get("api") else "WARN")
+            self.fps.set("N/A")
+            msg = "" if not svc else "the server is not answering /api/pipeline"
+            self.detail.setText(msg)
+            self.detail.setVisible(bool(msg))
+            return
+        cam = pipe.get("camera")
+        if cam == "fail" and not snap.get("v4l2"):
+            self.cam.set("NO CAMERA", "NO CAMERA")
+        else:
+            self._stage(self.cam, cam, True)
+        self._stage(self.mediamtx, pipe.get("mediamtx"), False)
+        self._stage(self.rtsp, pipe.get("rtsp"), False)
+        self._stage(self.hls, pipe.get("hls"), True)
+        self._stage(self.mic, pipe.get("mic"), False)
+        self.rec.set("on" if pipe.get("recording") else "off",
+                     "UP" if pipe.get("recording") else "OFF")
+        self.web.set("LIVE", "LIVE")
         self.fps.set(cd.read_device_env().get("FRAMERATE", "?") if svc else "N/A")
+        bad = cam not in ("ok", None) or pipe.get("rtsp") not in ("ok", None)
+        msg = (pipe.get("detail") or "") if bad else ""
+        self.detail.setText(msg)
+        self.detail.setVisible(bool(msg))
 
 
 class MessagePanel(Panel):
@@ -675,8 +838,9 @@ class BottomBar(QFrame):
     mediamtx/broadcast-api, the server function, and has nothing to do with
     the feed's visual mode; it sits next to Stop server, the other control
     on this same layer. Repair stayed under the feed (run-8 §3 was right
-    about that one): it's a genuine pipeline-reconvergence action. Dark /
-    Cam IPs are node-level too -- no obvious feed-adjacent home -- and On/Off
+    about that one): it's a genuine pipeline-reconvergence action. Cam IPs
+    is node-level too (Dark went: Hide is the privacy control now, and it
+    renders server-side for every consumer) -- no obvious feed-adjacent home -- and On/Off
     toggles the launchd login agent, which outlives any single feed session.
     """
 
@@ -692,14 +856,12 @@ class BottomBar(QFrame):
         self.b_onoff.clicked.connect(self._onoff)
         self.b_pause = QPushButton("Pause server")
         self.b_pause.clicked.connect(self._pause)
-        self.b_dark = QPushButton("Dark")
-        self.b_dark.clicked.connect(self._dark)
         self.b_cams = QPushButton("Cam IPs")
         self.b_cams.clicked.connect(self._cams)
         # run-8/9 §5: derived light theme, matching the Windows node's control.
         self.b_theme = QPushButton("Light theme")
         self.b_theme.clicked.connect(lambda: self.win.toggle_theme())
-        for b in (self.b_onoff, self.b_pause, self.b_dark, self.b_cams, self.b_theme):
+        for b in (self.b_onoff, self.b_pause, self.b_cams, self.b_theme):
             lay.addWidget(b)
 
         lay.addStretch(1)
@@ -748,9 +910,6 @@ class BottomBar(QFrame):
         probes.run_async(cd._livecam, action,
                          done=lambda _: self.win.set_action_busy(False))
 
-    def _dark(self):
-        probes.run_async(cd._livecam, "dark", done=self._refresh)
-
     def _cams(self):
         CamHubDialog(self.win).exec()
 
@@ -775,7 +934,6 @@ class BottomBar(QFrame):
         self.b_onoff.setEnabled(not busy)
         self.b_pause.setText("Pause server" if svc else "Resume server")
         self.b_pause.setEnabled(not busy)
-        self.b_dark.setEnabled(svc)
         self.set_status(self.win.action_label if busy else "Ready",
                         T.WARN if busy else None)
 
@@ -804,7 +962,7 @@ class Dashboard(QWidget):
         root.addLayout(self._build_header())
 
         self.p_system = SystemPanel()
-        self.p_disk = DiskPanel()
+        self.p_detect = DetectionPanel(self)
         self.p_procs = ProcessPanel()
         self.p_feed = FeedPanel(self)
         self.p_node = NodePanel()
@@ -833,7 +991,7 @@ class Dashboard(QWidget):
 
         right = QVBoxLayout()
         right.setSpacing(T.GAP_REGION)
-        for p in (self.p_disk, self.p_msg, self.p_node):
+        for p in (self.p_detect, self.p_msg, self.p_node):
             right.addWidget(p)
         right.addStretch(1)
 
@@ -845,7 +1003,7 @@ class Dashboard(QWidget):
         self.bottom = BottomBar(self)
         root.addWidget(self.bottom)
 
-        self.panels = (self.p_system, self.p_disk, self.p_procs, self.p_feed,
+        self.panels = (self.p_system, self.p_detect, self.p_procs, self.p_feed,
                        self.p_node, self.p_stack, self.p_msg, self.bottom)
 
         # Split cadence: cheap counters at 500ms, everything that walks processes
@@ -876,7 +1034,8 @@ class Dashboard(QWidget):
         bar = QHBoxLayout()
         bar.setContentsMargins(2, 0, 2, 0)
 
-        self.brand = QLabel("Webcam Server Stack")
+        # The product's own name, as the server reports it (/api/info).
+        self.brand = QLabel("Laptop LiveCam")
         self.brand.setObjectName("Brand")
         self.brand.setFont(_font(T.T_BRAND))
         self.uptime = QLabel("—")
@@ -969,9 +1128,12 @@ class Dashboard(QWidget):
             quals.append("plug in the camera")
         elif base in ("DEGRADED", "ERROR", "DOWN"):
             quals.append("suggest repair")
-        if snap.get("dark"):
-            quals.append("feed hidden")
+        if svc and snap.get("feed_mode") == "hide":
+            quals.append("feed hidden for everyone")
         self.qualifiers.setText(" | ".join(quals))
+        prod = (snap.get("info") or {}).get("product")
+        if prod and self.brand.text() != prod:
+            self.brand.setText(prod)
 
         for p in self.panels:
             p.update_from(snap)

@@ -32,6 +32,7 @@ import sys
 import threading
 import time
 import urllib.request
+import urllib.error
 
 from PySide6.QtCore import QObject, QThread, Signal
 
@@ -106,12 +107,56 @@ def _post(endpoint, data=b""):
         return r.read().decode().strip()
 
 
+def _api_json(endpoint, default=None):
+    """GET /api/<endpoint> as JSON, or `default`. For the measured state the
+    server already publishes (/api/pipeline): the GUI reports what the
+    pipeline measured, never what it infers from which processes exist."""
+    try:
+        with urllib.request.urlopen(f"{cd.API_BASE}/api/{endpoint}", timeout=2) as r:
+            return json.loads(r.read().decode() or "null")
+    except Exception:
+        return default
+
+
+def _post_text(endpoint, body):
+    """POST a plain-text body; the server's answer, or None on failure."""
+    try:
+        req = urllib.request.Request(f"{cd.API_BASE}/api/{endpoint}",
+                                     data=body.encode(), method="POST")
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, r.read().decode().strip()
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, e.read().decode().strip()
+        except Exception:
+            return e.code, ""
+    except Exception as exc:
+        return None, str(exc)
+
+
+def set_blur(on):
+    return _post_text("blur-mode", "true" if on else "false")
+
+
+def set_detect(on):
+    return _post_text("detect-always", "true" if on else "false")
+
+
+def set_low_power(on):
+    return _post_text("low-power", "true" if on else "false")
+
+
+def send_snapshot():
+    """The 'send the room to the chat' button -- same endpoint the viewer's
+    Snapshot uses. Returns (status, text) so the window can say what happened
+    (409 = notifications are not set up)."""
+    return _post_text("snapshot", "")
+
+
 def set_feed_mode(mode):
     return _post("feed-mode", mode.encode())
 
 
-def toggle_bw():
-    return _post("bw-mode")
 
 
 def toggle_msg_lock():
@@ -307,7 +352,13 @@ class SlowWorker(QThread):
                     "dark": os.path.exists(cd.DARK_FLAG),
                     "feed_mode": cd._api_get("feed-mode", "show"),
                     "msg_lock": cd._api_get("msg-lock", "false"),
-                    "bw_mode": cd._api_get("bw-mode", "false"),
+                    "blur": cd._api_get("blur-mode", "false") == "true",
+                    "detect_always": cd._api_get("detect-always", "?"),
+                    "notify_classes": cd._api_get("notify-classes", ""),
+                    # Measured per stage by the server itself. None = the API
+                    # did not answer, which panels show as unknown, not DOWN.
+                    "pipeline": _api_json("pipeline"),
+                    "info": _api_json("info", {}),
                     "cputemp": cd._cpu_temp(),
                     "smart": smart_lines(),
                     "broadcast": cd.read_broadcast(),
